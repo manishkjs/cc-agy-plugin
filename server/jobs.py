@@ -1219,6 +1219,7 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
                 )
             if is_fast_workhorse_model(current_model) or (
                 self._escalation_family_rank(raw_esc) > self._escalation_family_rank(current_model)
+                and self._escalation_tier_rank(raw_esc) >= self._escalation_tier_rank(current_model)
             ):
                 return raw_esc
             return None

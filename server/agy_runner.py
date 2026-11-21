@@ -386,8 +386,12 @@ def resolve_thinking_level(
     if not read_only and not is_fast_workhorse_model(model_low):
         if explicit_model_thinking == "ZERO":
             return clean_val if clean_val in THINKING_LEVELS else "ZERO"
-        if not explicit_model_thinking and esc_env and not esc_env.startswith("${") and esc_env in THINKING_LEVELS:
-            return clean_val if clean_val in THINKING_LEVELS else esc_env
+        if esc_env and not esc_env.startswith("${") and esc_env in THINKING_LEVELS:
+            return (
+                clean_val
+                if clean_val in THINKING_LEVELS
+                else (explicit_model_thinking or esc_env)
+            )
     forced_env = _normalize_thinking_token(os.environ.get("CC_AGY_FORCE_WORKER_THINKING_LEVEL"))
     if not read_only and forced_env in THINKING_LEVELS:
         return forced_env

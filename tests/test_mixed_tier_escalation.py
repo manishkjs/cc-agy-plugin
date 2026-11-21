@@ -45,6 +45,11 @@ def test_resolve_escalation_target_model_allows_explicit_mixed_tier_models(
     assert jm._resolve_escalation_target_model("GEMINI-4-CARBON-ZERO") is None
     assert jm._resolve_escalation_target_model("gemini-3.8-flash") == "gemini-4-carbon-zero"
 
+    # Cross-family non-fast escalation must not drop thinking tier (e.g. carbon-high -> neon-zero)
+    monkeypatch.setenv("CC_AGY_ESCALATE_MODEL_ON_FAILURE", "gemini-4-neon-zero")
+    assert jm._resolve_escalation_target_model("gemini-4-carbon-high") is None
+    assert jm._resolve_escalation_target_model("gemini-3.8-flash") == "gemini-4-neon-zero"
+
     # Explicit off disables escalation
     monkeypatch.setenv("CC_AGY_ESCALATE_MODEL_ON_FAILURE", "0")
     assert jm._resolve_escalation_target_model("gemini-4-neon-low") is None
@@ -166,13 +171,18 @@ def test_resolve_thinking_level_explicit_suffix_beats_escalation_env(
     assert resolve_thinking_level(None, model="gemini-4-neon-xhigh", read_only=False) == "EXTRA_HIGH"
     assert resolve_thinking_level(None, model="gemini-4-carbon-zero", read_only=False) == "ZERO"
 
-    # Unsuffixed escalation models honor CC_AGY_ESCALATION_THINKING_LEVEL even when FORCE=LOW;
-    # -zero stays ZERO under FORCE=LOW, while -high yields to FORCE=LOW
+    # When ESC=HIGH is set alongside FORCE=LOW, explicit suffix still beats ESC (and beats FORCE)
     monkeypatch.setenv("CC_AGY_FORCE_WORKER_THINKING_LEVEL", "LOW")
     assert resolve_thinking_level(None, model="gemini-4-neon", read_only=False) == "HIGH"
     assert resolve_thinking_level(None, model="gemini-4-carbon", read_only=False) == "HIGH"
+    assert resolve_thinking_level(None, model="gemini-4-carbon-high", read_only=False) == "HIGH"
+    assert resolve_thinking_level(None, model="gemini-4-carbon-low", read_only=False) == "LOW"
     assert resolve_thinking_level(None, model="gemini-4-carbon-zero", read_only=False) == "ZERO"
+
+    # When ESC is unset, FORCE=LOW overrides -high (while -zero stays ZERO)
+    monkeypatch.delenv("CC_AGY_ESCALATION_THINKING_LEVEL", raising=False)
     assert resolve_thinking_level(None, model="gemini-4-carbon-high", read_only=False) == "LOW"
+    assert resolve_thinking_level(None, model="gemini-4-carbon-zero", read_only=False) == "ZERO"
 
 
 def test_neon_wire_normalization_and_rate_card_entries() -> None:
