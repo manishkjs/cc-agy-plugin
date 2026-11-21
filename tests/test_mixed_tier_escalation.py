@@ -230,3 +230,164 @@ def test_neon_wire_normalization_and_rate_card_entries() -> None:
     assert neon_limits["context_window"] == 1048576
     assert neon_limits["max_output_tokens"] == 65536
     assert neon_limits["input_modalities"] == ["text", "image", "pdf", "audio", "video"]
+
+
+def test_qa_model_override_decouples_qa_from_escalation_and_passes_solo_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo_qa_override"
+    _init_git_repo(repo)
+    jm = JobManager(repo, worker_backend=lambda _req: {"text": "ok"})
+    job_id = "job-qa-override"
+    jm.store.diff_path(job_id).parent.mkdir(parents=True, exist_ok=True)
+    jm.store.diff_path(job_id).write_text("diff --git a/test_app.py b/test_app.py\n+assert True\n", encoding="utf-8")
+
+    monkeypatch.setenv("CC_AGY_BALANCED_QA_REVIEW", "1")
+    monkeypatch.setenv("CC_AGY_AUTONOMOUS_SOLO", "1")
+    monkeypatch.setenv("CC_AGY_QA_MODEL", "gemini-4-neon-medium")
+    monkeypatch.setenv("CC_AGY_ESCALATE_MODEL_ON_FAILURE", "gemini-4-neon-high")
+    monkeypatch.delenv("CC_AGY_QA_TIMEOUT_MS", raising=False)
+    monkeypatch.delenv("CC_AGY_QA_THINKING_LEVEL", raising=False)
+    monkeypatch.delenv("CC_AGY_FORCE_WORKER_THINKING_LEVEL", raising=False)
+
+    seen_calls: list[dict[str, Any]] = []
+
+    def _fake_ask_gemini(**kwargs: Any) -> dict[str, Any]:
+        seen_calls.append(dict(kwargs))
+        return {"text": "VERDICT: PASS\nAll requirements satisfied.", "usage": {}}
+
+    import server.genai_ask as genai_ask_mod
+
+    monkeypatch.setattr(genai_ask_mod, "ask_gemini", _fake_ask_gemini)
+
+    receipt = {
+        "job_id": job_id,
+        "model": "gemini-4-neon-low",
+        "status": "ok",
+        "acceptance_passed": True,
+        "files_changed": ["app.py", "test_app.py"],
+        "applied": False,
+        "worktree_dir": str(repo),
+        "raw_user_prompt": "Update x to 2",
+    }
+    jm.store.write_receipt(job_id, receipt)
+    jm._maybe_run_balanced_pre_apply_qa(
+        job_id,
+        receipt,
+        auto_apply=False,
+        in_place=False,
+        is_cancelled_now=False,
+    )
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["model"] == "gemini-4-neon-medium"
+    assert seen_calls[0]["thinking_level"] == "MEDIUM"
+    assert seen_calls[0]["timeout_ms"] == 90_000
+    assert jm._resolve_escalation_target_model("gemini-4-neon-low") == "gemini-4-neon-high"
+
+
+def test_qa_default_timeout_scales_for_high_and_honors_explicit_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo_qa_timeout"
+    _init_git_repo(repo)
+    jm = JobManager(repo, worker_backend=lambda _req: {"text": "ok"})
+    monkeypatch.setenv("CC_AGY_BALANCED_QA_REVIEW", "1")
+    monkeypatch.setenv("CC_AGY_AUTONOMOUS_SOLO", "1")
+    monkeypatch.setenv("CC_AGY_ESCALATE_MODEL_ON_FAILURE", "gemini-4-neon-high")
+    monkeypatch.delenv("CC_AGY_QA_MODEL", raising=False)
+    monkeypatch.delenv("CC_AGY_QA_THINKING_LEVEL", raising=False)
+    monkeypatch.delenv("CC_AGY_FORCE_WORKER_THINKING_LEVEL", raising=False)
+
+    seen_timeouts: list[int] = []
+
+    def _fake_ask_gemini(**kwargs: Any) -> dict[str, Any]:
+        seen_timeouts.append(int(kwargs["timeout_ms"]))
+        return {"text": "VERDICT: PASS\nAll requirements satisfied.", "usage": {}}
+
+    import server.genai_ask as genai_ask_mod
+
+    monkeypatch.setattr(genai_ask_mod, "ask_gemini", _fake_ask_gemini)
+
+    for idx, env_override in enumerate((None, "180000")):
+        job_id = f"job-qa-timeout-{idx}"
+        jm.store.diff_path(job_id).parent.mkdir(parents=True, exist_ok=True)
+        jm.store.diff_path(job_id).write_text("diff --git a/app.py b/app.py\n+x = 2\n", encoding="utf-8")
+        if env_override is None:
+            monkeypatch.delenv("CC_AGY_QA_TIMEOUT_MS", raising=False)
+        else:
+            monkeypatch.setenv("CC_AGY_QA_TIMEOUT_MS", env_override)
+        receipt = {
+            "job_id": job_id,
+            "model": "gemini-4-neon-low",
+            "status": "ok",
+            "acceptance_passed": True,
+            "files_changed": ["app.py"],
+            "applied": False,
+            "worktree_dir": str(repo),
+            "raw_user_prompt": "Update x to 2",
+        }
+        jm.store.write_receipt(job_id, receipt)
+        jm._maybe_run_balanced_pre_apply_qa(
+            job_id,
+            receipt,
+            auto_apply=False,
+            in_place=False,
+            is_cancelled_now=False,
+        )
+    assert seen_timeouts == [240_000, 180_000]
+
+
+def test_qa_never_retries_timeout_errors_but_retries_transient_5xx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo_qa_retry"
+    _init_git_repo(repo)
+    jm = JobManager(repo, worker_backend=lambda _req: {"text": "ok"})
+    monkeypatch.setenv("CC_AGY_BALANCED_QA_REVIEW", "1")
+    monkeypatch.setenv("CC_AGY_AUTONOMOUS_SOLO", "1")
+    monkeypatch.setenv("CC_AGY_ESCALATE_MODEL_ON_FAILURE", "gemini-4-neon-high")
+    monkeypatch.delenv("CC_AGY_QA_MODEL", raising=False)
+
+    class ReadTimeout(Exception):
+        pass
+
+    import server.genai_ask as genai_ask_mod
+
+    for idx, (exc_factory, expected_attempts) in enumerate(
+        (
+            (lambda: TimeoutError("upstream read timed out"), 1),
+            (lambda: ReadTimeout("client read timed out"), 1),
+            (lambda: ConnectionError("502 Bad Gateway: connection reset by peer"), 2),
+        )
+    ):
+        attempts = 0
+
+        def _failing_ask(**_kwargs: Any) -> dict[str, Any]:
+            nonlocal attempts
+            attempts += 1
+            raise exc_factory()
+
+        monkeypatch.setattr(genai_ask_mod, "ask_gemini", _failing_ask)
+        job_id = f"job-qa-retry-{idx}"
+        jm.store.diff_path(job_id).parent.mkdir(parents=True, exist_ok=True)
+        jm.store.diff_path(job_id).write_text("diff --git a/app.py b/app.py\n+x = 2\n", encoding="utf-8")
+        receipt = {
+            "job_id": job_id,
+            "model": "gemini-4-neon-low",
+            "status": "ok",
+            "acceptance_passed": True,
+            "files_changed": ["app.py"],
+            "applied": False,
+            "worktree_dir": str(repo),
+            "raw_user_prompt": "Update x to 2",
+        }
+        jm.store.write_receipt(job_id, receipt)
+        jm._maybe_run_balanced_pre_apply_qa(
+            job_id,
+            receipt,
+            auto_apply=False,
+            in_place=False,
+            is_cancelled_now=False,
+        )
+        assert attempts == expected_attempts
+

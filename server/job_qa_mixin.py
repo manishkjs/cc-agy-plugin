@@ -179,9 +179,17 @@ class JobQAMixin:
             return None
         cur_model = str(receipt.get("model") or "")
         esc_target = self._resolve_escalation_target_model(cur_model)
-        if not is_fast_workhorse_model(cur_model) and not post_escalation_round and not esc_target:
+        raw_qa_override = os.environ.get("CC_AGY_QA_MODEL", "").strip()
+        if raw_qa_override.startswith("${"):
+            raw_qa_override = ""
+        if (
+            not is_fast_workhorse_model(cur_model)
+            and not post_escalation_round
+            and not esc_target
+            and not raw_qa_override
+        ):
             return None
-        qa_model = esc_target or (
+        qa_model = raw_qa_override or esc_target or (
             cur_model if (post_escalation_round or autonomous_solo) else None
         )
         if not qa_model:
@@ -244,7 +252,7 @@ class JobQAMixin:
         # Same-model self-QA only runs on warnings. A different (stronger) reviewer always gets one look:
         # Flash often writes its own passing test file, which clears every warning while the change is
         # still wrong, so a warning-gated cross-model review never fires on exactly those diffs.
-        if autonomous_solo and not warn_items and qa_model == cur_model:
+        if autonomous_solo and not warn_items and qa_model.strip().lower() == cur_model.strip().lower():
             return None
         if warn_items:
             spec_sections.append("### Automated Diff Warnings\n" + "\n".join(f"- {w}" for w in warn_items))
@@ -300,17 +308,24 @@ class JobQAMixin:
         qa_model_low = str(qa_model).strip().lower()
         if qa_model_low.endswith("-zero") and not explicit_qa_env:
             qa_thinking = "ZERO"
-        elif raw_qa_thinking in ("ZERO", "MINIMAL", "LOW", "MEDIUM", "HIGH"):
+        elif raw_qa_thinking in ("ZERO", "MINIMAL", "LOW", "MEDIUM", "HIGH", "EXTRA_HIGH"):
             qa_thinking = raw_qa_thinking
         elif qa_model_low.endswith("-zero"):
             qa_thinking = "ZERO"
+        elif qa_model_low.endswith("-xhigh"):
+            qa_thinking = "EXTRA_HIGH"
         elif qa_model_low.endswith("-high"):
             qa_thinking = "HIGH"
         elif qa_model_low.endswith("-medium"):
             qa_thinking = "MEDIUM"
         else:
             qa_thinking = "LOW"
-        qa_timeout_ms = max(5_000, _env_int("CC_AGY_QA_TIMEOUT_MS", 90_000))
+        default_qa_timeout_ms = (
+            240_000
+            if (qa_thinking in ("HIGH", "EXTRA_HIGH") or qa_model_low.endswith(("-high", "-xhigh")))
+            else 90_000
+        )
+        qa_timeout_ms = max(5_000, _env_int("CC_AGY_QA_TIMEOUT_MS", default_qa_timeout_ms))
 
         def _should_escalate_qa(
             p_qa: dict[str, Any],
@@ -377,9 +392,18 @@ class JobQAMixin:
                     with self._lock:
                         cancelled_retry = (job_id in self._cancelled) or self._shutting_down
                     _dl_r, _, _rem_r = self._session_deadline_budget()
+                    err_low = err_s.lower()
+                    is_timeout_err = (
+                        isinstance(qa_exc, TimeoutError)
+                        or "readtimeout" in type(qa_exc).__name__.lower()
+                        or "timeout" in type(qa_exc).__name__.lower()
+                        or "timed out" in err_low
+                        or "readtimeout" in err_low
+                    )
                     if (
                         _qa_try == 0
                         and not cancelled_retry
+                        and not is_timeout_err
                         and not is_quota_or_rate_limit_error(err_s)
                         and (_dl_r is None or _rem_r >= 150.0)
                     ):

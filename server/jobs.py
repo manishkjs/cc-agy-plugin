@@ -3363,12 +3363,19 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
             timeout_note: str | None = None
             _qa_flag_chk = env_flag("CC_AGY_BALANCED_QA_REVIEW")
             _esc_dl_chk, _, _rem_b_chk = self._session_deadline_budget()
+            _qa_override_chk = os.environ.get("CC_AGY_QA_MODEL", "").strip()
+            if _qa_override_chk.startswith("${"):
+                _qa_override_chk = ""
             _qa_will_audit_checkpoint = (
                 not in_place
                 and not existing_rec_for_intent.get("escalated_from_model")
                 and not existing_rec_for_intent.get("skip_balanced_qa")
                 and not existing_rec_for_intent.get("qa_review")
-                and (is_fast_workhorse_model(model) or bool(self._resolve_escalation_target_model(model)))
+                and (
+                    is_fast_workhorse_model(model)
+                    or bool(self._resolve_escalation_target_model(model))
+                    or bool(_qa_override_chk)
+                )
                 and (resolve_cost_profile() == "balanced" or env_flag("CC_AGY_AUTONOMOUS_SOLO") is True)
                 and _qa_flag_chk is not False
                 and (self.worker_backend is None or _qa_flag_chk is True)

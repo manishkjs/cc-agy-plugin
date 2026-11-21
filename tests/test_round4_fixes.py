@@ -3098,12 +3098,12 @@ def test_v9_carbon_zero_thinking_budget_and_qa_retry_error_escalation(
             "usage": {"prompt_token_count": 400, "candidates_token_count": 40, "total_token_count": 440},
         }
 
-    def ask_timeout(req: dict[str, object]) -> dict[str, object]:
+    def ask_transient(req: dict[str, object]) -> dict[str, object]:
         qa_reqs.append(dict(req))
-        raise TimeoutError("upstream read timed out")
+        raise ConnectionError("502 Bad Gateway: connection reset by peer")
 
     store = ReceiptStore(tmp_path / "data_v9_czero", workspace_root=repo)
-    jm = JobManager(workspace_root=repo, store=store, worker_backend=worker_cz, ask_backend=ask_timeout)
+    jm = JobManager(workspace_root=repo, store=store, worker_backend=worker_cz, ask_backend=ask_transient)
     try:
         d = jm.delegate_start(
             "Set X = 2 in mod.py",
