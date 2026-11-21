@@ -222,6 +222,48 @@
       "long_context_input_multiplier": 2.0,
       "long_context_output_multiplier": 1.5
     },
+    "gemini-4-neon": {
+      "input": 3.00,
+      "cached_input": 0.15,
+      "output": 15.00,
+      "long_context_input_multiplier": 2.0,
+      "long_context_output_multiplier": 2.0
+    },
+    "neon": {
+      "input": 3.00,
+      "cached_input": 0.15,
+      "output": 15.00,
+      "long_context_input_multiplier": 2.0,
+      "long_context_output_multiplier": 2.0
+    },
+    "gemini-4-neon-xhigh": {
+      "input": 3.00,
+      "cached_input": 0.15,
+      "output": 15.00,
+      "long_context_input_multiplier": 2.0,
+      "long_context_output_multiplier": 2.0
+    },
+    "gemini-4-neon-high": {
+      "input": 3.00,
+      "cached_input": 0.15,
+      "output": 15.00,
+      "long_context_input_multiplier": 2.0,
+      "long_context_output_multiplier": 2.0
+    },
+    "gemini-4-neon-medium": {
+      "input": 3.00,
+      "cached_input": 0.15,
+      "output": 15.00,
+      "long_context_input_multiplier": 2.0,
+      "long_context_output_multiplier": 2.0
+    },
+    "gemini-4-neon-low": {
+      "input": 3.00,
+      "cached_input": 0.15,
+      "output": 15.00,
+      "long_context_input_multiplier": 2.0,
+      "long_context_output_multiplier": 2.0
+    },
     "bon-experiment-arm-226": {
       "input": 2.00,
       "cached_input": 0.20,
@@ -286,7 +328,9 @@
       "gemini-4-hydrogen": ["LOW", "MEDIUM", "HIGH", "EXTRA_HIGH"],
       "hydrogen": ["LOW", "MEDIUM", "HIGH", "EXTRA_HIGH"],
       "gemini-4-carbon": ["LOW", "MEDIUM", "HIGH"],
-      "carbon": ["LOW", "MEDIUM", "HIGH"]
+      "carbon": ["LOW", "MEDIUM", "HIGH"],
+      "gemini-4-neon": ["LOW", "MEDIUM", "HIGH", "EXTRA_HIGH"],
+      "neon": ["LOW", "MEDIUM", "HIGH", "EXTRA_HIGH"]
     }
   },
   "model_limits": {
@@ -307,6 +351,11 @@
         "input_modalities": ["text", "image", "pdf", "audio", "video"]
       },
       "carbon": {
+        "context_window": 1048576,
+        "max_output_tokens": 65536,
+        "input_modalities": ["text", "image", "pdf", "audio", "video"]
+      },
+      "neon": {
         "context_window": 1048576,
         "max_output_tokens": 65536,
         "input_modalities": ["text", "image", "pdf", "audio", "video"]

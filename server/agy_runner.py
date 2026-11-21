@@ -178,6 +178,33 @@ def resolve_containment_profile(
     return "full"
 
 
+PARALLEL_BATCHING_INSTRUCTION = (
+    "Every model turn re-sends the full conversation, so serial one-at-a-time tool calls "
+    "multiply latency and token cost. In each turn, issue in parallel every independent tool "
+    "call you need next: batch independent searches (search_dir, find_file, list_dir, "
+    "ctx_search), file reads (view_file, ctx_get; skip files already inlined in the prompt and "
+    "read substantial 1..260-line ranges), and edits or writes (edit_file, create_file across "
+    "independent files). Call tools sequentially only when a call depends on a prior output. "
+    "In run_command, combine dependent shell steps with `&&` and independent read-only checks "
+    "with `;` instead of making separate shell turns; when a command fails, fix all reported "
+    "errors before re-running. Never repeat a search or re-read unchanged content, and never "
+    "skip required checks to save turns."
+)
+
+PARALLEL_BATCHING_REMINDER = (
+    "<system-reminder>\n"
+    "Work efficiently: your last two turns each issued only one tool call. Every turn "
+    "re-sends the full conversation, so batch all independent searches, file reads, and "
+    "edits in parallel in a single turn, and combine shell steps with `&&` or `;` inside "
+    "run_command. Call tools sequentially only when a step strictly depends on prior output; "
+    "never skip required verification.\n"
+    "</system-reminder>"
+)
+
+_PARALLEL_BATCH_MIN_STREAK = 2
+_PARALLEL_BATCH_COOLDOWN_TURNS = 2
+
+
 def build_worker_system_prompt(
     ws_str: str,
     *,
@@ -198,7 +225,7 @@ def build_worker_system_prompt(
         f"{WORKER_SYSTEM_PROMPT}\n"
         f"- Root: {ws_str}\n"
         f"- Tools ({eff_profile}): {tool_list}.\n"
-        "- Edit early: skip view_file on inlined files; batch view_file (1..260 lines); emit edit_file/create_file (<1,500 thinking tokens/turn).\n"
+        "- Batch & edit early: every turn re-sends full context; issue independent searches, reads (1..260 lines, skip inlined files), and edits in parallel, chain shell steps with `&&`/`;`, and emit edits early (<1,500 thinking tokens/turn).\n"
         "- Verify: skip `python3 -c`/`node -e` probes; run Acceptance tests and stop once green.\n"
         "- Contracts: never shadow `Cls.attr` via `self.attr = ...` in `__init__` from `os.getcwd()`/`os.environ`/defaults unless passed by caller (keeps subclassing & `monkeypatch.setattr(Cls, 'attr', ...)` intact); never alter default paths for test `cwd` (use `tmp_path`/`monkeypatch`).\n"
         "- Non-interactive: call report_to_lead(kind='spec_conflict'|'question'|'blocker', ...) only if blocked.\n"
@@ -347,12 +374,6 @@ def resolve_thinking_level(
         raw_env = ""
     model_low = (model or "").strip().lower()
     clean_val = _normalize_thinking_token(value)
-    esc_env = _normalize_thinking_token(os.environ.get("CC_AGY_ESCALATION_THINKING_LEVEL"))
-    if not read_only and not is_fast_workhorse_model(model_low):
-        if esc_env and not esc_env.startswith("${") and esc_env in THINKING_LEVELS:
-            return clean_val if clean_val in THINKING_LEVELS else esc_env
-        if model_low.endswith("-zero"):
-            return clean_val if clean_val in THINKING_LEVELS else "ZERO"
     forced_env = _normalize_thinking_token(os.environ.get("CC_AGY_FORCE_WORKER_THINKING_LEVEL"))
     if not read_only and forced_env in THINKING_LEVELS:
         return forced_env
@@ -367,6 +388,10 @@ def resolve_thinking_level(
         if clean_val in THINKING_LEVELS:
             return clean_val
         return explicit_model_thinking
+    esc_env = _normalize_thinking_token(os.environ.get("CC_AGY_ESCALATION_THINKING_LEVEL"))
+    if not read_only and not is_fast_workhorse_model(model_low):
+        if esc_env and not esc_env.startswith("${") and esc_env in THINKING_LEVELS:
+            return clean_val if clean_val in THINKING_LEVELS else esc_env
     default_level = "HIGH" if read_only else ("MEDIUM" if resolve_cost_profile() == "quality" else "LOW")
     raw = _normalize_thinking_token(value or raw_env or default_level)
     if raw.startswith("${"):
@@ -2735,14 +2760,22 @@ async def _run_sdk_worker(request: dict[str, Any]) -> dict[str, Any]:
                 has_report_to_lead=bool(progress_path),
             )
         )
+        custom_sys_text = (
+            sys_text
+            if PARALLEL_BATCHING_INSTRUCTION in sys_text
+            else f"{sys_text}\n\n<parallel_batching>\n{PARALLEL_BATCHING_INSTRUCTION}\n</parallel_batching>"
+        )
         if force_custom and hasattr(types, "CustomSystemInstructions"):
-            cfg_kwargs["system_instructions"] = types.CustomSystemInstructions(text=sys_text)
+            cfg_kwargs["system_instructions"] = types.CustomSystemInstructions(text=custom_sys_text)
         elif hasattr(types, "TemplatedSystemInstructions") and hasattr(types, "SystemInstructionSection"):
             cfg_kwargs["system_instructions"] = types.TemplatedSystemInstructions(
-                sections=[types.SystemInstructionSection(title="straitjacket_worker_rules", content=sys_text)]
+                sections=[
+                    types.SystemInstructionSection(title="straitjacket_worker_rules", content=sys_text),
+                    types.SystemInstructionSection(title="parallel_batching", content=PARALLEL_BATCHING_INSTRUCTION),
+                ]
             )
         elif hasattr(types, "CustomSystemInstructions"):
-            cfg_kwargs["system_instructions"] = types.CustomSystemInstructions(text=sys_text)
+            cfg_kwargs["system_instructions"] = types.CustomSystemInstructions(text=custom_sys_text)
     if request.get("_sdk_conversation_id"):
         cfg_kwargs["conversation_id"] = str(request["_sdk_conversation_id"])
         cfg_kwargs["session_continuation_mode"] = (
@@ -2752,10 +2785,19 @@ async def _run_sdk_worker(request: dict[str, Any]) -> dict[str, Any]:
         )
     prewalk_state: dict[str, Any] = {"first_edit_path": None, "pending": {}, "cancel_task": None}
     agent_holder_for_hooks: list[Any] = [None]
+    hooks_list: list[Any] = []
     if request.get("_prewalk_stop_on_first_edit"):
-        cfg_kwargs["hooks"] = _build_prewalk_first_edit_hooks(
-            ws_str, prewalk_state, agent_holder_for_hooks
+        hooks_list.extend(
+            _build_prewalk_first_edit_hooks(
+                ws_str, prewalk_state, agent_holder_for_hooks
+            )
         )
+    if _is_parallel_batch_reminder_enabled():
+        hooks_list.extend(
+            _build_parallel_batch_reminder_hooks(agent_holder_for_hooks)
+        )
+    if hooks_list:
+        cfg_kwargs["hooks"] = hooks_list
     cfg = ag.LocalAgentConfig(**cfg_kwargs)
 
     tool_calls_log: list[dict[str, Any]] = []
@@ -3082,6 +3124,165 @@ def _build_prewalk_first_edit_hooks(
             )
 
     return [_record_edit_target, _cancel_after_first_edit]
+
+
+def _is_parallel_batch_reminder_enabled(
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True unless `CC_AGY_PARALLEL_BATCH_REMINDER` explicitly disables it."""
+    source = os.environ if env is None else env
+    raw = str(source.get("CC_AGY_PARALLEL_BATCH_REMINDER", "")).strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _enum_name(value: Any) -> str:
+    """Normalize an enum or string field to its uppercase short name."""
+    if value is None:
+        return ""
+    raw = str(getattr(value, "name", None) or getattr(value, "value", None) or value)
+    return raw.rsplit(".", 1)[-1].strip().upper()
+
+
+class ParallelBatchTracker:
+    """Tracks per-turn tool-call counts to trigger append-only batching reminders.
+
+    Attributes:
+      min_streak: Consecutive single-tool-call model turns required to arm a reminder.
+      cooldown_turns: Minimum completed model turns between reminders.
+      turn_started: Whether at least one model step has been observed.
+      current_turn_tools: Tool-call steps observed since the latest model step.
+      single_call_streak: Consecutive completed model turns with exactly one tool call.
+      turns_since_reminder: Completed model turns elapsed since the last reminder.
+      pending_reminder: Whether a reminder is armed for the next active tool call.
+      reminders_sent: Total reminders emitted in this session.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_streak: int = _PARALLEL_BATCH_MIN_STREAK,
+        cooldown_turns: int = _PARALLEL_BATCH_COOLDOWN_TURNS,
+    ) -> None:
+        """Initializes the tracker."""
+        self.min_streak = max(1, int(min_streak))
+        self.cooldown_turns = max(1, int(cooldown_turns))
+        self.turn_started = False
+        self.current_turn_tools = 0
+        self.single_call_streak = 0
+        self.turns_since_reminder = self.cooldown_turns
+        self.pending_reminder = False
+        self.reminders_sent = 0
+        self._seen_model_step_keys: set[str] = set()
+
+    def observe_step(self, step: Any) -> bool:
+        """Records a completed SDK `Step` and returns True when a reminder should fire.
+
+        Arms the reminder once `min_streak` consecutive completed model turns each
+        issued exactly one tool call (respecting `cooldown_turns`), and emits it
+        only when a subsequent tool call runs so idle/final responses are never
+        re-awakened.
+        """
+        step_type = _enum_name(getattr(step, "type", None))
+        if step_type in ("SYSTEM_MESSAGE", "COMPACTION", "FINISH"):
+            if step_type == "FINISH":
+                self.pending_reminder = False
+            return False
+
+        if step_type == "TOOL_CALL":
+            self.current_turn_tools += 1
+            if self.pending_reminder:
+                self.pending_reminder = False
+                self.turns_since_reminder = 0
+                self.single_call_streak = 0
+                self.reminders_sent += 1
+                return True
+            return False
+
+        source = _enum_name(getattr(step, "source", None))
+        usage_meta = getattr(step, "usage_metadata", None)
+        if source != "MODEL" and usage_meta is None:
+            return False
+
+        raw_step_id = getattr(step, "id", None)
+        raw_step_idx = getattr(step, "step_index", None)
+        step_key = (
+            str(raw_step_id)
+            if raw_step_id not in (None, "")
+            else (str(raw_step_idx) if raw_step_idx is not None else "")
+        )
+        if step_key:
+            if step_key in self._seen_model_step_keys:
+                return False
+            self._seen_model_step_keys.add(step_key)
+
+        if self.turn_started:
+            self.turns_since_reminder += 1
+            if self.current_turn_tools == 1:
+                self.single_call_streak += 1
+            else:
+                self.single_call_streak = 0
+                self.pending_reminder = False
+            if (
+                self.single_call_streak >= self.min_streak
+                and self.turns_since_reminder >= self.cooldown_turns
+            ):
+                self.pending_reminder = True
+
+        self.turn_started = True
+        self.current_turn_tools = 0
+        if bool(getattr(step, "is_complete_response", False)):
+            self.pending_reminder = False
+        return False
+
+
+def _build_parallel_batch_reminder_hooks(
+    agent_holder: list[Any],
+    tracker: ParallelBatchTracker | None = None,
+    *,
+    min_streak: int = _PARALLEL_BATCH_MIN_STREAK,
+    cooldown_turns: int = _PARALLEL_BATCH_COOLDOWN_TURNS,
+) -> list[Any]:
+    """Build an append-only SDK post-step hook that nudges after serial single-call streaks.
+
+    Uses `google.antigravity.hooks.hooks._PostStepHook` (present in SDK 0.1.22 and 0.1.24)
+    to count tool calls per model turn and queues `PARALLEL_BATCHING_REMINDER` via
+    `agent.conversation.connection.send_trigger_notification(...)` while a tool call is
+    active so earlier prompt history is never rewritten and KV cache prefixes stay intact.
+    Returns an empty list if the installed SDK does not expose `_PostStepHook`.
+    """
+    try:
+        from google.antigravity.hooks import hooks as ag_hooks_mod
+    except Exception:
+        return []
+    post_step_cls = getattr(ag_hooks_mod, "_PostStepHook", None)
+    if post_step_cls is None:
+        return []
+
+    active_tracker = tracker or ParallelBatchTracker(
+        min_streak=min_streak,
+        cooldown_turns=cooldown_turns,
+    )
+
+    class _ParallelBatchReminderHook(post_step_cls):  # type: ignore[misc,valid-type]
+        """Observes completed steps and sends an append-only batching reminder on streak."""
+
+        async def run(self, context: Any, data: Any) -> None:
+            del context
+            if not active_tracker.observe_step(data):
+                return
+            agent_ref = agent_holder[0] if agent_holder else None
+            if agent_ref is None:
+                return
+            try:
+                conv = getattr(agent_ref, "conversation", None)
+                conn = getattr(conv, "connection", None)
+                send_fn = getattr(conn, "send_trigger_notification", None)
+                if callable(send_fn):
+                    await maybe_await(send_fn(PARALLEL_BATCHING_REMINDER))
+            except Exception:
+                pass
+
+    return [_ParallelBatchReminderHook()]
 
 
 async def resolve_stop_reason(resp: Any) -> str | None:

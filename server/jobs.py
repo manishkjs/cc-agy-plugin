@@ -1157,6 +1157,8 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
     def _is_bounded_lead_session(self) -> bool:
         if env_flag("CC_AGY_AUTO_CONTINUE_DIRTY_WORKTREE") is True:
             return True
+        if env_flag("CC_AGY_AUTONOMOUS_SOLO") is True:
+            return True
         if self.worker_backend is not None:
             return False
         if is_strict_mode_enabled():
@@ -1174,18 +1176,17 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
         return self.worker_backend is None
 
     def _resolve_escalation_target_model(self, current_model: str) -> str | None:
-        """Return the escalated worker model (default `DEFAULT_ESCALATION_MODEL`, Carbon zero-thinking) when escalating from the fast tier, or None."""
+        """Return the escalated worker model for `current_model`, or None when escalation is disabled."""
+        raw_esc = os.environ.get("CC_AGY_ESCALATE_MODEL_ON_FAILURE", "").strip()
+        low_esc = raw_esc.lower()
+        if low_esc in ("0", "false", "no", "off"):
+            return None
+        if raw_esc and low_esc not in ("1", "true", "yes", "on"):
+            return raw_esc if raw_esc != current_model else None
         if not is_fast_workhorse_model(current_model):
             return None
-        raw_esc = os.environ.get("CC_AGY_ESCALATE_MODEL_ON_FAILURE", "").strip()
-        if raw_esc.lower() in ("0", "false", "no", "off"):
-            return None
-        if raw_esc:
-            target = (
-                DEFAULT_ESCALATION_MODEL
-                if raw_esc.lower() in ("1", "true", "yes", "on")
-                else raw_esc
-            )
+        if low_esc in ("1", "true", "yes", "on"):
+            target = DEFAULT_ESCALATION_MODEL
         elif resolve_cost_profile() == "economy":
             return None
         elif self._is_bounded_lead_session() or self.worker_backend is None:
@@ -3327,8 +3328,8 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
                 and not existing_rec_for_intent.get("escalated_from_model")
                 and not existing_rec_for_intent.get("skip_balanced_qa")
                 and not existing_rec_for_intent.get("qa_review")
-                and is_fast_workhorse_model(model)
-                and resolve_cost_profile() == "balanced"
+                and (is_fast_workhorse_model(model) or bool(self._resolve_escalation_target_model(model)))
+                and (resolve_cost_profile() == "balanced" or env_flag("CC_AGY_AUTONOMOUS_SOLO") is True)
                 and _qa_flag_chk is not False
                 and (self.worker_backend is None or _qa_flag_chk is True)
                 and (_esc_dl_chk is None or _rem_b_chk >= 90.0)
@@ -4705,6 +4706,7 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
             and has_escalation_time
             and receipt.get("status") not in ("cancelled", "interrupted", "spec_conflict")
         ):
+            prior_model = str(receipt.get("model") or "the initial worker")
             acc_failures = [
                 f"$ {r.get('command', '')} (exit {r.get('exit_code', 1)}):\n{r.get('output_tail', '')}"
                 for r in acc_results_list
@@ -4712,22 +4714,22 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
             ]
             stub_warn_list = [str(w) for w in unexempted_stub_warns if w]
             if acc_failures:
-                fail_detail = "\n\nFailing acceptance commands from the Flash attempt:\n" + "\n\n".join(acc_failures)
+                fail_detail = f"\n\nFailing acceptance commands from the {prior_model} attempt:\n" + "\n\n".join(acc_failures)
             elif stub_warn_list:
-                fail_detail = "\n\nPre-existing test mutation warnings from the Flash attempt:\n" + "\n".join(
+                fail_detail = f"\n\nPre-existing test mutation warnings from the {prior_model} attempt:\n" + "\n".join(
                     f"- {w}" for w in stub_warn_list
                 )
             else:
                 fail_detail = (
-                    f"\n\nPrior Flash attempt ended with status={receipt.get('status')!r}, error={receipt.get('error')!r}."
+                    f"\n\nPrior {prior_model} attempt ended with status={receipt.get('status')!r}, error={receipt.get('error')!r}."
                 )
-            prior_flash_summary = " ".join(str(receipt.get("summary") or "").split())[:500]
-            flash_summary_note = (
-                f"\n\nPrior Flash diagnostic summary:\n{prior_flash_summary}"
-                if prior_flash_summary
+            prior_worker_summary = " ".join(str(receipt.get("summary") or "").split())[:500]
+            worker_summary_note = (
+                f"\n\nPrior {prior_model} diagnostic summary:\n{prior_worker_summary}"
+                if prior_worker_summary
                 else ""
             )
-            esc_target_name = self._resolve_escalation_target_model(str(receipt.get("model") or "")) or "Gemini 4 Carbon"
+            esc_target_name = self._resolve_escalation_target_model(prior_model) or "Gemini 4 Carbon"
             worker_timeout = float(timeout_seconds or receipt.get("timeout_seconds") or 600.0)
             if esc_session_deadline is not None:
                 worker_timeout = min(worker_timeout, max(60.0, rem_esc_budget))
@@ -4735,13 +4737,13 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
                 return self.delegate_continue(
                     job_id=job_id,
                     follow_up_prompt=(
-                        "The initial Gemini Flash attempt did not complete all requirements or failed verification checks. "
+                        f"The initial {prior_model} attempt did not complete all requirements or failed verification checks. "
                         f"You are now escalated to {esc_target_name}. Inspect the existing changes in the worktree, "
                         "complete all requirements from the original task specification, and ensure all acceptance "
                         "and unit tests pass. When a test fails, trace and fix the root cause in production code "
                         "(including imported helper or caller modules) rather than weakening test inputs or altering "
                         "pre-existing test expectations (unless the specification explicitly requires updating existing "
-                        "test expectations)." + flash_summary_note + fail_detail
+                        "test expectations)." + worker_summary_note + fail_detail
                     ),
                     allowed_paths=receipt.get("allowed_paths"),
                     acceptance=None,

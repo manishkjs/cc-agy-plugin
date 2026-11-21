@@ -178,9 +178,10 @@ class JobQAMixin:
         ):
             return None
         cur_model = str(receipt.get("model") or "")
-        if not is_fast_workhorse_model(cur_model) and not post_escalation_round:
+        esc_target = self._resolve_escalation_target_model(cur_model)
+        if not is_fast_workhorse_model(cur_model) and not post_escalation_round and not esc_target:
             return None
-        qa_model = self._resolve_escalation_target_model(cur_model) or (
+        qa_model = esc_target or (
             cur_model if (post_escalation_round or autonomous_solo) else None
         )
         if not qa_model:

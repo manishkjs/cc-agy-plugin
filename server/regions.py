@@ -203,6 +203,15 @@ def normalize_wire_model_name(model: str, *, custom_gateway: bool = False) -> st
         "gemini-4-hydrogen-xhigh",
     ):
         return "gemini-4-hydrogen"
+    if low in (
+        "neon",
+        "gemini-4-neon-zero",
+        "gemini-4-neon-low",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+    ):
+        return "gemini-4-neon"
     if low.endswith("-zero") and len(cleaned) > 5:
         return cleaned[:-5]
     return cleaned
