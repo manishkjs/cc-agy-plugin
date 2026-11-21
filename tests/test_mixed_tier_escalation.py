@@ -31,11 +31,19 @@ def test_resolve_escalation_target_model_allows_explicit_mixed_tier_models(
     _init_git_repo(repo)
     jm = JobManager(repo, worker_backend=lambda _req: {"text": "ok"})
 
-    # Explicit target works from any non-fast-workhorse current model
+    # Explicit target works from any lower-tier current model
     monkeypatch.setenv("CC_AGY_ESCALATE_MODEL_ON_FAILURE", "gemini-4-neon-high")
     assert jm._resolve_escalation_target_model("gemini-4-neon-low") == "gemini-4-neon-high"
     assert jm._resolve_escalation_target_model("gemini-4-carbon-low") == "gemini-4-neon-high"
     assert jm._resolve_escalation_target_model("gemini-4-neon-high") is None
+
+    # Never downgrade or self-escalate across case variants
+    monkeypatch.setenv("CC_AGY_ESCALATE_MODEL_ON_FAILURE", "gemini-4-carbon-zero")
+    assert jm._resolve_escalation_target_model("gemini-4-carbon") is None
+    assert jm._resolve_escalation_target_model("gemini-4-carbon-high") is None
+    assert jm._resolve_escalation_target_model("gemini-4-neon-high") is None
+    assert jm._resolve_escalation_target_model("GEMINI-4-CARBON-ZERO") is None
+    assert jm._resolve_escalation_target_model("gemini-3.8-flash") == "gemini-4-carbon-zero"
 
     # Explicit off disables escalation
     monkeypatch.setenv("CC_AGY_ESCALATE_MODEL_ON_FAILURE", "0")
@@ -151,15 +159,20 @@ def test_resolve_thinking_level_explicit_suffix_beats_escalation_env(
     monkeypatch.delenv("CC_AGY_DELEGATE_THINKING_LEVEL", raising=False)
     monkeypatch.setenv("CC_AGY_ESCALATION_THINKING_LEVEL", "HIGH")
 
-    # Explicit tier suffixes take precedence over CC_AGY_ESCALATION_THINKING_LEVEL
+    # Explicit tier suffixes take precedence over CC_AGY_ESCALATION_THINKING_LEVEL (unforced)
     assert resolve_thinking_level(None, model="gemini-4-neon-low", read_only=False) == "LOW"
     assert resolve_thinking_level(None, model="gemini-4-neon-medium", read_only=False) == "MEDIUM"
     assert resolve_thinking_level(None, model="gemini-4-neon-high", read_only=False) == "HIGH"
+    assert resolve_thinking_level(None, model="gemini-4-neon-xhigh", read_only=False) == "EXTRA_HIGH"
     assert resolve_thinking_level(None, model="gemini-4-carbon-zero", read_only=False) == "ZERO"
 
-    # Unsuffixed escalation models still honor CC_AGY_ESCALATION_THINKING_LEVEL
+    # Unsuffixed escalation models honor CC_AGY_ESCALATION_THINKING_LEVEL even when FORCE=LOW;
+    # -zero stays ZERO under FORCE=LOW, while -high yields to FORCE=LOW
+    monkeypatch.setenv("CC_AGY_FORCE_WORKER_THINKING_LEVEL", "LOW")
     assert resolve_thinking_level(None, model="gemini-4-neon", read_only=False) == "HIGH"
     assert resolve_thinking_level(None, model="gemini-4-carbon", read_only=False) == "HIGH"
+    assert resolve_thinking_level(None, model="gemini-4-carbon-zero", read_only=False) == "ZERO"
+    assert resolve_thinking_level(None, model="gemini-4-carbon-high", read_only=False) == "LOW"
 
 
 def test_neon_wire_normalization_and_rate_card_entries() -> None:
@@ -194,6 +207,14 @@ def test_neon_wire_normalization_and_rate_card_entries() -> None:
 
     for prefix in ("gemini-4-neon", "neon"):
         assert rc["gemini_thinking_levels"]["prefixes"][prefix] == ["LOW", "MEDIUM", "HIGH", "EXTRA_HIGH"]
+
+    from server.gateway import KNOWN_GEMINI_MODELS
+    from server.regions import GLOBAL_ONLY_MODELS
+
+    assert "gemini-4-neon" in KNOWN_GEMINI_MODELS
+    assert "gemini-4-neon" in GLOBAL_ONLY_MODELS
+    assert "gemini-4-neon-high" in GLOBAL_ONLY_MODELS
+    assert "neon" in GLOBAL_ONLY_MODELS
 
     neon_limits = rc["model_limits"]["prefixes"]["neon"]
     assert neon_limits["context_window"] == 1048576

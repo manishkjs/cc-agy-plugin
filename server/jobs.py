@@ -61,6 +61,7 @@ from server.verification_policy import (
 from server.regions import (
     DEFAULT_FAST_MODEL,
     is_fast_workhorse_model,
+    normalize_wire_model_name,
     DEFAULT_ESCALATION_MODEL,
     DEFAULT_DIFF_PAGE_TOKENS,
     MAX_TOOL_RESPONSE_TOKENS,
@@ -1175,6 +1176,30 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
             return False
         return self.worker_backend is None
 
+    @staticmethod
+    def _escalation_tier_rank(model: str) -> int:
+        low = model.strip().lower()
+        if low.endswith("-zero"):
+            return 0
+        if low.endswith("-low"):
+            return 1
+        if low.endswith("-medium"):
+            return 2
+        if low.endswith("-high"):
+            return 3
+        if low.endswith("-xhigh"):
+            return 4
+        return 2
+
+    @staticmethod
+    def _escalation_family_rank(model: str) -> int:
+        if is_fast_workhorse_model(model):
+            return 0
+        base = normalize_wire_model_name(model, custom_gateway=False).lower()
+        if "neon" in base:
+            return 2
+        return 1
+
     def _resolve_escalation_target_model(self, current_model: str) -> str | None:
         """Return the escalated worker model for `current_model`, or None when escalation is disabled."""
         raw_esc = os.environ.get("CC_AGY_ESCALATE_MODEL_ON_FAILURE", "").strip()
@@ -1182,7 +1207,21 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
         if low_esc in ("0", "false", "no", "off"):
             return None
         if raw_esc and low_esc not in ("1", "true", "yes", "on"):
-            return raw_esc if raw_esc != current_model else None
+            if low_esc == current_model.strip().lower():
+                return None
+            cur_base = normalize_wire_model_name(current_model, custom_gateway=False).lower()
+            tgt_base = normalize_wire_model_name(raw_esc, custom_gateway=False).lower()
+            if cur_base == tgt_base:
+                return (
+                    raw_esc
+                    if self._escalation_tier_rank(raw_esc) > self._escalation_tier_rank(current_model)
+                    else None
+                )
+            if is_fast_workhorse_model(current_model) or (
+                self._escalation_family_rank(raw_esc) > self._escalation_family_rank(current_model)
+            ):
+                return raw_esc
+            return None
         if not is_fast_workhorse_model(current_model):
             return None
         if low_esc in ("1", "true", "yes", "on"):
@@ -1193,7 +1232,7 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
             target = DEFAULT_ESCALATION_MODEL
         else:
             return None
-        return target if target != current_model else None
+        return target if target.lower() != current_model.strip().lower() else None
 
     def _same_model_retry_limit(self) -> int:
         """Plugin-side retries on the same worker model before handing a failed turn back to the Lead.
@@ -4707,6 +4746,7 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
             and receipt.get("status") not in ("cancelled", "interrupted", "spec_conflict")
         ):
             prior_model = str(receipt.get("model") or "the initial worker")
+            prior_label = "Flash" if is_fast_workhorse_model(prior_model) else prior_model
             acc_failures = [
                 f"$ {r.get('command', '')} (exit {r.get('exit_code', 1)}):\n{r.get('output_tail', '')}"
                 for r in acc_results_list
@@ -4714,18 +4754,18 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
             ]
             stub_warn_list = [str(w) for w in unexempted_stub_warns if w]
             if acc_failures:
-                fail_detail = f"\n\nFailing acceptance commands from the {prior_model} attempt:\n" + "\n\n".join(acc_failures)
+                fail_detail = f"\n\nFailing acceptance commands from the {prior_label} attempt:\n" + "\n\n".join(acc_failures)
             elif stub_warn_list:
-                fail_detail = f"\n\nPre-existing test mutation warnings from the {prior_model} attempt:\n" + "\n".join(
+                fail_detail = f"\n\nPre-existing test mutation warnings from the {prior_label} attempt:\n" + "\n".join(
                     f"- {w}" for w in stub_warn_list
                 )
             else:
                 fail_detail = (
-                    f"\n\nPrior {prior_model} attempt ended with status={receipt.get('status')!r}, error={receipt.get('error')!r}."
+                    f"\n\nPrior {prior_label} attempt ended with status={receipt.get('status')!r}, error={receipt.get('error')!r}."
                 )
             prior_worker_summary = " ".join(str(receipt.get("summary") or "").split())[:500]
             worker_summary_note = (
-                f"\n\nPrior {prior_model} diagnostic summary:\n{prior_worker_summary}"
+                f"\n\nPrior {prior_label} diagnostic summary:\n{prior_worker_summary}"
                 if prior_worker_summary
                 else ""
             )
@@ -4737,7 +4777,7 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
                 return self.delegate_continue(
                     job_id=job_id,
                     follow_up_prompt=(
-                        f"The initial {prior_model} attempt did not complete all requirements or failed verification checks. "
+                        f"The initial {'Gemini Flash' if prior_label == 'Flash' else prior_label} attempt did not complete all requirements or failed verification checks. "
                         f"You are now escalated to {esc_target_name}. Inspect the existing changes in the worktree, "
                         "complete all requirements from the original task specification, and ensure all acceptance "
                         "and unit tests pass. When a test fails, trace and fix the root cause in production code "

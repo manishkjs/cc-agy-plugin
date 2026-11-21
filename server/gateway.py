@@ -68,6 +68,7 @@ KNOWN_GEMINI_MODELS = frozenset(
     {
         "gemini-4-carbon",
         "gemini-4-hydrogen",
+        "gemini-4-neon",
     }
 )
 PRO_CLASS_MODELS = frozenset({"gemini-4-carbon"})
@@ -152,6 +153,7 @@ LONG_DECODE_RE = re.compile(
 DEFAULT_PRICES_PER_MTOK: dict[str, tuple[float, float, float]] = {
     "gemini-4-carbon": (2.00, 0.20, 12.00),
     "gemini-4-hydrogen": (1.50, 0.075, 7.50),
+    "gemini-4-neon": (3.00, 0.15, 15.00),
     "claude-opus-5-5": (4.00, 0.20, 20.00),
     "claude-sonnet-5-5": (2.00, 0.20, 10.00),
 }

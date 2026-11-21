@@ -225,7 +225,7 @@ def build_worker_system_prompt(
         f"{WORKER_SYSTEM_PROMPT}\n"
         f"- Root: {ws_str}\n"
         f"- Tools ({eff_profile}): {tool_list}.\n"
-        "- Batch & edit early: every turn re-sends full context; issue independent searches, reads (1..260 lines, skip inlined files), and edits in parallel, chain shell steps with `&&`/`;`, and emit edits early (<1,500 thinking tokens/turn).\n"
+        "- Edit early: skip view_file on inlined files; emit edit_file/create_file early (<1,500 thinking tokens/turn).\n"
         "- Verify: skip `python3 -c`/`node -e` probes; run Acceptance tests and stop once green.\n"
         "- Contracts: never shadow `Cls.attr` via `self.attr = ...` in `__init__` from `os.getcwd()`/`os.environ`/defaults unless passed by caller (keeps subclassing & `monkeypatch.setattr(Cls, 'attr', ...)` intact); never alter default paths for test `cwd` (use `tmp_path`/`monkeypatch`).\n"
         "- Non-interactive: call report_to_lead(kind='spec_conflict'|'question'|'blocker', ...) only if blocked.\n"
@@ -374,24 +374,27 @@ def resolve_thinking_level(
         raw_env = ""
     model_low = (model or "").strip().lower()
     clean_val = _normalize_thinking_token(value)
-    forced_env = _normalize_thinking_token(os.environ.get("CC_AGY_FORCE_WORKER_THINKING_LEVEL"))
-    if not read_only and forced_env in THINKING_LEVELS:
-        return forced_env
     explicit_model_thinking = (
-        "HIGH" if model_low.endswith("-high")
+        "EXTRA_HIGH" if model_low.endswith("-xhigh")
+        else "HIGH" if model_low.endswith("-high")
         else "MEDIUM" if model_low.endswith("-medium")
         else "LOW" if model_low.endswith("-low")
         else "ZERO" if model_low.endswith("-zero")
         else None
     )
+    esc_env = _normalize_thinking_token(os.environ.get("CC_AGY_ESCALATION_THINKING_LEVEL"))
+    if not read_only and not is_fast_workhorse_model(model_low):
+        if explicit_model_thinking == "ZERO":
+            return clean_val if clean_val in THINKING_LEVELS else "ZERO"
+        if not explicit_model_thinking and esc_env and not esc_env.startswith("${") and esc_env in THINKING_LEVELS:
+            return clean_val if clean_val in THINKING_LEVELS else esc_env
+    forced_env = _normalize_thinking_token(os.environ.get("CC_AGY_FORCE_WORKER_THINKING_LEVEL"))
+    if not read_only and forced_env in THINKING_LEVELS:
+        return forced_env
     if not read_only and explicit_model_thinking:
         if clean_val in THINKING_LEVELS:
             return clean_val
         return explicit_model_thinking
-    esc_env = _normalize_thinking_token(os.environ.get("CC_AGY_ESCALATION_THINKING_LEVEL"))
-    if not read_only and not is_fast_workhorse_model(model_low):
-        if esc_env and not esc_env.startswith("${") and esc_env in THINKING_LEVELS:
-            return clean_val if clean_val in THINKING_LEVELS else esc_env
     default_level = "HIGH" if read_only else ("MEDIUM" if resolve_cost_profile() == "quality" else "LOW")
     raw = _normalize_thinking_token(value or raw_env or default_level)
     if raw.startswith("${"):
@@ -2752,6 +2755,7 @@ async def _run_sdk_worker(request: dict[str, Any]) -> dict[str, Any]:
         os.environ.get("CC_AGY_CUSTOM_SYSTEM_PROMPT", "").strip().lower() in ("1", "true", "yes")
     )
     if use_short_preamble:
+        explicit_sys_prompt = bool(request.get("system_prompt"))
         sys_text = str(
             request.get("system_prompt")
             or build_worker_system_prompt(
@@ -2762,18 +2766,18 @@ async def _run_sdk_worker(request: dict[str, Any]) -> dict[str, Any]:
         )
         custom_sys_text = (
             sys_text
-            if PARALLEL_BATCHING_INSTRUCTION in sys_text
+            if (explicit_sys_prompt or PARALLEL_BATCHING_INSTRUCTION in sys_text)
             else f"{sys_text}\n\n<parallel_batching>\n{PARALLEL_BATCHING_INSTRUCTION}\n</parallel_batching>"
         )
         if force_custom and hasattr(types, "CustomSystemInstructions"):
             cfg_kwargs["system_instructions"] = types.CustomSystemInstructions(text=custom_sys_text)
         elif hasattr(types, "TemplatedSystemInstructions") and hasattr(types, "SystemInstructionSection"):
-            cfg_kwargs["system_instructions"] = types.TemplatedSystemInstructions(
-                sections=[
-                    types.SystemInstructionSection(title="straitjacket_worker_rules", content=sys_text),
-                    types.SystemInstructionSection(title="parallel_batching", content=PARALLEL_BATCHING_INSTRUCTION),
-                ]
-            )
+            sections = [types.SystemInstructionSection(title="straitjacket_worker_rules", content=sys_text)]
+            if not explicit_sys_prompt:
+                sections.append(
+                    types.SystemInstructionSection(title="parallel_batching", content=PARALLEL_BATCHING_INSTRUCTION)
+                )
+            cfg_kwargs["system_instructions"] = types.TemplatedSystemInstructions(sections=sections)
         elif hasattr(types, "CustomSystemInstructions"):
             cfg_kwargs["system_instructions"] = types.CustomSystemInstructions(text=custom_sys_text)
     if request.get("_sdk_conversation_id"):
@@ -3182,6 +3186,9 @@ class ParallelBatchTracker:
         only when a subsequent tool call runs so idle/final responses are never
         re-awakened.
         """
+        depth = getattr(step, "depth", 0)
+        if depth not in (0, None):
+            return False
         step_type = _enum_name(getattr(step, "type", None))
         if step_type in ("SYSTEM_MESSAGE", "COMPACTION", "FINISH"):
             if step_type == "FINISH":
@@ -3199,8 +3206,7 @@ class ParallelBatchTracker:
             return False
 
         source = _enum_name(getattr(step, "source", None))
-        usage_meta = getattr(step, "usage_metadata", None)
-        if source != "MODEL" and usage_meta is None:
+        if source != "MODEL" and getattr(step, "usage_metadata", None) is None:
             return False
 
         raw_step_id = getattr(step, "id", None)
@@ -3245,9 +3251,10 @@ def _build_parallel_batch_reminder_hooks(
     """Build an append-only SDK post-step hook that nudges after serial single-call streaks.
 
     Uses `google.antigravity.hooks.hooks._PostStepHook` (present in SDK 0.1.22 and 0.1.24)
-    to count tool calls per model turn and queues `PARALLEL_BATCHING_REMINDER` via
-    `agent.conversation.connection.send_trigger_notification(...)` while a tool call is
-    active so earlier prompt history is never rewritten and KV cache prefixes stay intact.
+    to count root-trajectory (`depth == 0`) tool calls per model turn and queues
+    `PARALLEL_BATCHING_REMINDER` via `agent.conversation.connection.send_trigger_notification(...)`
+    right after a tool call completes (terminal `DONE`/`ERROR` step) so earlier prompt
+    history is never rewritten and KV cache prefixes stay intact.
     Returns an empty list if the installed SDK does not expose `_PostStepHook`.
     """
     try:

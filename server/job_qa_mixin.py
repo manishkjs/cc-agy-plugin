@@ -148,7 +148,7 @@ class JobQAMixin:
         timeout_seconds: float | None = None,
         wait_budget: float | None = None,
     ) -> dict[str, Any] | None:
-        """Run a 1-shot pre-apply QA diff audit on un-escalated Flash passes in `balanced`."""
+        """Run a 1-shot pre-apply QA diff audit on un-escalated worker passes."""
         qa_flag = env_flag("CC_AGY_BALANCED_QA_REVIEW")
         if qa_flag is False:
             return None
@@ -400,8 +400,9 @@ class JobQAMixin:
                     "required by the specification), and verify all tests pass."
                 )
             if parsed_q.get("verdict") == "ERROR":
+                worker_label = "Flash" if is_fast_workhorse_model(cur_model) else (cur_model or "the worker")
                 return (
-                    f"A pre-apply QA diff audit ({qa_model}) timed out or errored before verifying Flash's candidate patch.\n\n"
+                    f"A pre-apply QA diff audit ({qa_model}) timed out or errored before verifying {worker_label}'s candidate patch.\n\n"
                     f"{review_bundle['pointer_prompt']}\n\n"
                     "Audit the candidate diff against every requirement and edge case in the Original User Request, "
                     "fix any missing branches or bugs in production code without weakening pre-existing test "

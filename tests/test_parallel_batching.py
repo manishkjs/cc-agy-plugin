@@ -53,7 +53,28 @@ def test_parallel_batching_instruction_content_and_prompt_stability() -> None:
         second = build_worker_system_prompt("/tmp/ws", profile=profile, has_report_to_lead=True)
         assert first == second
         assert estimate_tokens(first) < 350
-        assert "in parallel" in first
+
+
+def test_parallel_batch_tracker_ignores_subagent_depth_and_handles_real_sdk_steps() -> None:
+    tracker = ParallelBatchTracker(min_streak=2, cooldown_turns=2)
+    # Subagent steps (depth=1) must not pollute root trajectory streak
+    assert tracker.observe_step(SimpleNamespace(type="THINKING", source="MODEL", step_index=0, depth=1)) is False
+    assert tracker.observe_step(SimpleNamespace(type="TOOL_CALL", source="MODEL", step_index=1, depth=1)) is False
+    assert tracker.observe_step(SimpleNamespace(type="THINKING", source="MODEL", step_index=2, depth=1)) is False
+    assert tracker.observe_step(SimpleNamespace(type="TOOL_CALL", source="MODEL", step_index=3, depth=1)) is False
+    assert tracker.turn_started is False
+    assert tracker.single_call_streak == 0
+
+    from google.antigravity.connections.local.event_processor import LocalConnectionStep
+
+    s0 = LocalConnectionStep.from_dict({"step_index": 0, "depth": 0, "source": "SOURCE_MODEL", "state": "STATE_DONE", "thinking": "plan 1"})
+    s1 = LocalConnectionStep.from_dict({"step_index": 1, "depth": 0, "source": "SOURCE_MODEL", "state": "STATE_DONE", "view_file": {"path": "a.py"}})
+    s2 = LocalConnectionStep.from_dict({"step_index": 2, "depth": 0, "source": "SOURCE_MODEL", "state": "STATE_DONE", "thinking": "plan 2"})
+    s3 = LocalConnectionStep.from_dict({"step_index": 3, "depth": 0, "source": "SOURCE_MODEL", "state": "STATE_DONE", "view_file": {"path": "b.py"}})
+    s4 = LocalConnectionStep.from_dict({"step_index": 4, "depth": 0, "source": "SOURCE_MODEL", "state": "STATE_DONE", "thinking": "plan 3"})
+    s5 = LocalConnectionStep.from_dict({"step_index": 5, "depth": 0, "source": "SOURCE_MODEL", "state": "STATE_DONE", "view_file": {"path": "c.py"}})
+    results = [tracker.observe_step(st) for st in (s0, s1, s2, s3, s4, s5)]
+    assert results == [False, False, False, False, False, True]
 
 
 def test_parallel_batch_tracker_triggers_after_two_single_call_turns_and_respects_cooldown() -> None:
@@ -165,6 +186,9 @@ def test_parallel_batch_reminder_hook_sends_trigger_notification(monkeypatch: py
     fake_hooks_pkg.hooks = fake_hooks_mod  # type: ignore[attr-defined]
     fake_ag = py_types.ModuleType("google.antigravity")
     fake_ag.hooks = fake_hooks_pkg  # type: ignore[attr-defined]
+    import google
+
+    monkeypatch.setattr(google, "antigravity", fake_ag, raising=False)
     monkeypatch.setitem(sys.modules, "google.antigravity", fake_ag)
     monkeypatch.setitem(sys.modules, "google.antigravity.hooks", fake_hooks_pkg)
     monkeypatch.setitem(sys.modules, "google.antigravity.hooks.hooks", fake_hooks_mod)
@@ -267,6 +291,9 @@ def test_run_worker_wires_parallel_batching_prompt_and_composes_hooks(
     fake_ag.LocalAgentConfig = _capture_cfg  # type: ignore[attr-defined]
     fake_ag.Agent = _FakeAgent  # type: ignore[attr-defined]
 
+    import google
+
+    monkeypatch.setattr(google, "antigravity", fake_ag, raising=False)
     monkeypatch.setitem(sys.modules, "google.antigravity", fake_ag)
     monkeypatch.setitem(sys.modules, "google.antigravity.types", fake_types)
     monkeypatch.setitem(sys.modules, "google.antigravity.policy", fake_policy)
