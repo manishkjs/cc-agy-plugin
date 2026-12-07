@@ -135,9 +135,161 @@ _THINKING_TO_EFFORT: dict[str, str] = {
 
 _BINARY_PROBE_LOCK = threading.Lock()
 _BINARY_PROBE_CACHE: dict[tuple[str, int, int], tuple[bool, str]] = {}
+_BINARY_CAPS_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
 
 _MODEL_FALLBACK_LOCK = threading.Lock()
 _MODEL_FALLBACK_CACHE: dict[tuple[str, str, str, str], str] = {}
+
+# Minimum supported external `agy` CLI version. Earlier builds silently ignore
+# `--model`/`--effort` in headless print mode and execute `/`-prefixed prompts
+# as slash commands instead of prompt text.
+MIN_SUPPORTED_AGY_CLI_VERSION = "1.1.12"
+_MIN_SUPPORTED_AGY_CLI_VERSION_TUPLE = (1, 1, 12)
+_AGY_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)(?:\.(\d+))?")
+_AGY_VERSION_LINE_RE = re.compile(
+    r"^(?:(?:agy|antigravity(?:[\s-]+cli)?)\s+)?(?:version\s+)?"
+    r"v?([0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?)\b",
+    re.IGNORECASE,
+)
+_AGY_SETTINGS_FLAG_RE = re.compile(r"(?:^|\s)--settings(?:\s|=|$)")
+
+# Ephemeral `--settings` deny lists applied whenever `agy --help` advertises
+# `--settings` (introduced in `agy` 1.5.8). Covers all 8 upstream permission
+# actions (`cli_setting_manager.go`: `command`, `unsandboxed`, `read_file`,
+# `write_file`, `read_url`, `execute_url`, `download_url`, `mcp`). Clearing
+# `"allow": []` prevents saved global `settings.json` allowlists from leaking,
+# while setting `"toolPermission"` to `"request-review"` (when workspace reads
+# are allowed) or `"strict"` (when toolless) overrides any saved
+# `"always-proceed"` without turning workspace `read_file` into a soft-denied
+# prompt under upstream `PermissionGrantsFor` (`cli/backend/server.go:2218`).
+_AGY_READ_ONLY_DENY_RULES = (
+    "write_file(*)",
+    "command(*)",
+    "unsandboxed(*)",
+    "mcp(*)",
+    "read_url(*)",
+    "execute_url(*)",
+    "download_url(*)",
+)
+_AGY_NO_TOOLS_DENY_RULES = (
+    "read_file(*)",
+    *_AGY_READ_ONLY_DENY_RULES,
+)
+
+
+def parse_agy_version_tuple(version: str | None) -> tuple[int, int, int] | None:
+    """Parse a leading semver triple from an `agy` version string.
+
+    Args:
+        version: Version string such as `"1.5.18"` or `"v1.1.12-beta.1"`, or
+            `None`.
+
+    Returns:
+        `(major, minor, patch)` integer tuple, or `None` if `version` is empty
+        or does not start with a numeric major.minor version.
+    """
+    if not isinstance(version, str):
+        return None
+    match = _AGY_SEMVER_RE.match(version.strip())
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3) or 0))
+
+
+def is_agy_version_below_floor(
+    version: str | None,
+    floor: tuple[int, int, int] = _MIN_SUPPORTED_AGY_CLI_VERSION_TUPLE,
+) -> bool:
+    """Return True only when `version` parses as a semver strictly below `floor`."""
+    parsed = parse_agy_version_tuple(version)
+    return parsed is not None and parsed < floor
+
+
+def format_agy_version_floor_error(
+    agy_bin: str | Path,
+    detected_version: str,
+) -> tuple[str, str]:
+    """Return `(error, remediation)` for an outdated `agy` CLI binary."""
+    error = (
+        f"Installed Antigravity CLI (`{agy_bin}`) has version {detected_version!r}, "
+        f"which is below the minimum supported version {MIN_SUPPORTED_AGY_CLI_VERSION!r} "
+        "(older builds silently ignore `--model`/`--effort` in headless mode and "
+        "treat `/`-prefixed prompts as slash commands)."
+    )
+    remediation = (
+        "Run `agy update` (or `python3 -m server.install --install-agy-cli`) "
+        f"to upgrade to {MIN_SUPPORTED_AGY_CLI_VERSION} or newer."
+    )
+    return error, remediation
+
+
+def _build_ephemeral_settings_json(*, allow_read_file: bool) -> str:
+    """Return compact JSON for `agy --settings` enforcing read-only or toolless mode."""
+    deny_rules = _AGY_READ_ONLY_DENY_RULES if allow_read_file else _AGY_NO_TOOLS_DENY_RULES
+    # Upstream `PermissionGrantsFor` puts `read_file(/)` in Effective.Ask under
+    # `"strict"` (which headless print mode soft-denies), while `"request-review"`
+    # keeps DefaultAllow workspace `read_file` and still overrides `"always-proceed"`.
+    tool_permission = "request-review" if allow_read_file else "strict"
+    return json.dumps(
+        {
+            "toolPermission": tool_permission,
+            "permissions": {"allow": [], "deny": list(deny_rules)},
+        },
+        separators=(",", ":"),
+    )
+
+
+def _compute_print_timeout_and_watchdog(timeout_seconds: float) -> tuple[str, float]:
+    """Compute `(agy_print_timeout_arg, parent_watchdog_seconds)`.
+
+    Passes the requested budget directly to `agy --print-timeout` and adds a
+    bounded grace buffer to the parent watchdog so `agy` can finish startup,
+    run `cleanupBackgroundTasks`, and flush its terminal result frame
+    (`conversation_id`, `usage`, `finished_reason`) before the parent kills the
+    process tree.
+    """
+    timeout_sec = max(0.05, float(timeout_seconds))
+    if timeout_sec < 1.0:
+        print_timeout_arg = f"{max(50, int(round(timeout_sec * 1000)))}ms"
+        grace_sec = max(0.05, timeout_sec * 0.15)
+    else:
+        if abs(timeout_sec - round(timeout_sec)) < 1e-6:
+            print_timeout_arg = f"{int(round(timeout_sec))}s"
+        else:
+            print_timeout_arg = f"{timeout_sec:.3f}".rstrip("0").rstrip(".") + "s"
+        grace_sec = min(5.0, max(1.0, timeout_sec * 0.15))
+    return print_timeout_arg, timeout_sec + grace_sec
+
+
+def _extract_finished_reason(
+    payload: Mapping[str, Any] | None,
+    outer_event: Mapping[str, Any] | None = None,
+) -> tuple[str, str | None]:
+    """Extract normalized `finished_reason` from an `agy` result envelope.
+
+    Args:
+        payload: Primary result dictionary (or `None`).
+        outer_event: Optional enclosing stream-json `result` event dict checked
+            when `payload` does not carry `finished_reason`.
+
+    Returns:
+        `(reason, malformed_error)` where `reason` is lowercase non-empty only
+        when the turn ended abnormally (e.g. `"print_timeout"`, `"interrupted"`),
+        and `malformed_error` is non-None when `finished_reason` is not a string.
+    """
+    raw: Any = None
+    has_key = False
+    for source_map in (payload, outer_event):
+        if isinstance(source_map, Mapping) and "finished_reason" in source_map:
+            raw = source_map["finished_reason"]
+            has_key = True
+            if raw is not None:
+                break
+    if not has_key or raw is None:
+        return "", None
+    if not isinstance(raw, str):
+        return "", "Antigravity CLI returned malformed finished_reason; expected a string."
+    return raw.strip().lower(), None
 
 class _BoundedLedger(OrderedDict):
     """Mapping that keeps only the `max_entries` most recently used keys."""
@@ -382,9 +534,11 @@ def is_external_agy_binary(
         verdict = (False, f"probe_failed:{exc}")
         with _BINARY_PROBE_LOCK:
             _BINARY_PROBE_CACHE[cache_key] = verdict
+            _BINARY_CAPS_CACHE[cache_key] = frozenset()
         return verdict
 
     combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    caps: frozenset[str] = frozenset({"--settings"}) if _AGY_SETTINGS_FLAG_RE.search(combined) else frozenset()
     if "--is_google_internal" in combined or "--use_stubby_auth" in combined:
         verdict = (False, "internal_jetski_binary")
     elif proc.returncode != 0:
@@ -396,7 +550,32 @@ def is_external_agy_binary(
 
     with _BINARY_PROBE_LOCK:
         _BINARY_PROBE_CACHE[cache_key] = verdict
+        _BINARY_CAPS_CACHE[cache_key] = caps
     return verdict
+
+
+def supports_agy_settings_flag(
+    agy_bin: str | Path | None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when `agy_bin --help` advertises the ephemeral `--settings` flag."""
+    if not agy_bin:
+        return False
+    cand = Path(agy_bin).expanduser()
+    try:
+        resolved = cand.resolve()
+        st = resolved.stat()
+    except OSError:
+        return False
+    cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
+    with _BINARY_PROBE_LOCK:
+        if cache_key in _BINARY_PROBE_CACHE and cache_key in _BINARY_CAPS_CACHE:
+            return "--settings" in _BINARY_CAPS_CACHE[cache_key]
+    ok, _ = is_external_agy_binary(cand, env=env)
+    if not ok:
+        return False
+    with _BINARY_PROBE_LOCK:
+        return "--settings" in _BINARY_CAPS_CACHE.get(cache_key, frozenset())
 
 
 _VERSION_PROBE_CACHE: dict[tuple[str, int, int], str | None] = {}
@@ -406,32 +585,44 @@ def _read_installed_agy_version_offline(
     agy_bin: str | Path | None,
     env: Mapping[str, str] | None = None,
 ) -> str | None:
-    """Read installed `agy` version from adjacent manifest metadata or memory cache without spawning `agy`."""
-    source = env if env is not None else os.environ
-    candidates: list[Path] = []
-    if agy_bin:
-        cand_bin = Path(agy_bin).expanduser()
-        try:
-            resolved = cand_bin.resolve()
-            st = resolved.stat()
-            cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
-            with _BINARY_PROBE_LOCK:
-                cached_ver = _VERSION_PROBE_CACHE.get(cache_key)
-            if cached_ver:
-                return cached_ver
-        except OSError:
-            pass
-        candidates.append(cand_bin.parent / "agy.manifest.json")
-    candidates.append(managed_agy_bin_dir(source) / "agy.manifest.json")
-    candidates.append(agy_cli_config_dir(source) / "cache" / "install_manifest.json")
+    """Read installed `agy` version from adjacent manifest metadata or cache without spawning `agy`."""
+    del env
+    if not agy_bin:
+        return None
+    cand_bin = Path(agy_bin).expanduser()
+    bin_mtime_ns: int | None = None
+    candidates: list[Path] = [cand_bin.parent / "agy.manifest.json"]
+    try:
+        resolved = cand_bin.resolve()
+        st = resolved.stat()
+        bin_mtime_ns = st.st_mtime_ns
+        cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
+        with _BINARY_PROBE_LOCK:
+            cached_ver = _VERSION_PROBE_CACHE.get(cache_key)
+        if cached_ver:
+            return cached_ver
+        resolved_manifest = resolved.parent / "agy.manifest.json"
+        if resolved_manifest not in candidates:
+            candidates.append(resolved_manifest)
+    except OSError:
+        pass
     for cand in candidates:
         try:
-            if cand.is_file() and cand.stat().st_size > 2:
-                data = json.loads(cand.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    raw_ver = data.get("version")
-                    if isinstance(raw_ver, str) and raw_ver.strip():
-                        return raw_ver.strip()
+            if not cand.is_file():
+                continue
+            cand_st = cand.stat()
+            if cand_st.st_size <= 2:
+                continue
+            # If the binary was replaced in place (for example via `agy update`)
+            # after the installer wrote `agy.manifest.json`, ignore the stale
+            # manifest rather than pinning the user to an outdated version.
+            if bin_mtime_ns is not None and cand_st.st_mtime_ns < bin_mtime_ns:
+                continue
+            data = json.loads(cand.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                raw_ver = data.get("version")
+                if isinstance(raw_ver, str) and raw_ver.strip():
+                    return raw_ver.strip()
         except (OSError, ValueError):
             continue
     return None
@@ -442,9 +633,6 @@ def probe_agy_cli_version(
     env: Mapping[str, str] | None = None,
 ) -> str | None:
     """Return the version string reported by `agy --version`, cached by file stat."""
-    offline_ver = _read_installed_agy_version_offline(agy_bin, env=env)
-    if offline_ver:
-        return offline_ver
     if not agy_bin:
         return None
     cand = Path(agy_bin).expanduser()
@@ -474,10 +662,15 @@ def probe_agy_cli_version(
         if proc.returncode == 0:
             raw = (proc.stdout or proc.stderr or "").strip().splitlines()
             if raw:
-                m = re.search(r"([0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?)", raw[0].strip())
-                ver = m.group(1) if m else raw[0].strip()[:64]
+                first_line = raw[0].strip()
+                if first_line and not first_line.startswith(("{", "[")):
+                    match = _AGY_VERSION_LINE_RE.match(first_line)
+                    if match:
+                        ver = match.group(1)
     except (OSError, subprocess.SubprocessError):
         ver = None
+    if ver is None:
+        ver = _read_installed_agy_version_offline(agy_bin, env=env)
     with _BINARY_PROBE_LOCK:
         _VERSION_PROBE_CACHE[cache_key] = ver
     return ver
@@ -1161,6 +1354,10 @@ def inspect_agy_cli_offline(env: Mapping[str, str] | None = None) -> dict[str, A
         and detected_version
         and detected_version != pinned_version
     )
+    version_unsupported = bool(
+        binary_found
+        and is_agy_version_below_floor(detected_version)
+    )
     token_file_path = cfg_dir / "antigravity-oauth-token"
     onboarding_file_path = cfg_dir / "cache" / "onboarding.json"
     token_file_present = token_file_path.exists()
@@ -1184,6 +1381,7 @@ def inspect_agy_cli_offline(env: Mapping[str, str] | None = None) -> dict[str, A
         and not would_consumer_block
         and not would_unverified_tier_block
         and not version_mismatch
+        and not version_unsupported
     )
     ok = (
         binary_found
@@ -1192,6 +1390,7 @@ def inspect_agy_cli_offline(env: Mapping[str, str] | None = None) -> dict[str, A
         and not consumer_blocked
         and not unverified_tier_blocked
         and not version_mismatch
+        and not version_unsupported
     )
 
     error: str | None = None
@@ -1226,6 +1425,8 @@ def inspect_agy_cli_offline(env: Mapping[str, str] | None = None) -> dict[str, A
             f"Run `CC_AGY_CLI_VERSION={pinned_version} python3 -m server.install --install-agy-cli` "
             "or update `CC_AGY_CLI_VERSION`."
         )
+    elif version_unsupported and agy_bin and detected_version:
+        error, remediation = format_agy_version_floor_error(agy_bin, detected_version)
     elif not auth_ok:
         terminal_signin = _terminal_signin_fallback(source)
         if token_gap:
@@ -1281,6 +1482,9 @@ def inspect_agy_cli_offline(env: Mapping[str, str] | None = None) -> dict[str, A
         "agy_bin": agy_bin,
         "version": detected_version,
         "pinned_version": pinned_version,
+        "min_supported_version": MIN_SUPPORTED_AGY_CLI_VERSION,
+        "version_mismatch": version_mismatch,
+        "version_unsupported": version_unsupported,
         "managed_bin_path": str(managed_bin),
         "auth_configured": auth_ok,
         "auth_failure_marker_active": auth_failure_marker_active,
@@ -1446,10 +1650,23 @@ def ensure_agy_cli_installed(
     """Ensure the external `agy` binary is installed in `managed_agy_bin_dir`."""
     source = env if env is not None else os.environ
     pinned_ver = _clean_env_str(source, "CC_AGY_CLI_VERSION")
+    if pinned_ver and is_agy_version_below_floor(pinned_ver):
+        return {
+            "ok": False,
+            "bootstrapped": False,
+            "agy_bin": None,
+            "skipped_internal_binaries": [],
+            "error": (
+                f"Pinned CC_AGY_CLI_VERSION={pinned_ver!r} is below the minimum supported "
+                f"version {MIN_SUPPORTED_AGY_CLI_VERSION!r}. Unset CC_AGY_CLI_VERSION or "
+                f"pin {MIN_SUPPORTED_AGY_CLI_VERSION} or newer."
+            ),
+        }
     existing_bin, skipped_internal = resolve_agy_cli_binary(source)
+    existing_ver: str | None = None
     if existing_bin is not None:
         existing_ver = probe_agy_cli_version(existing_bin, env=source)
-        if not pinned_ver or existing_ver == pinned_ver:
+        if (not pinned_ver or existing_ver == pinned_ver) and not is_agy_version_below_floor(existing_ver):
             return {
                 "ok": True,
                 "bootstrapped": False,
@@ -1460,15 +1677,19 @@ def ensure_agy_cli_installed(
 
     explicit_override = _explicit_cli_bin_override(source)
     if explicit_override:
+        override_err = (
+            f"Explicit CC_AGY_CLI_BIN ({explicit_override}) is invalid or does not match pinned version; "
+            "unset CC_AGY_CLI_BIN to allow automatic installation."
+        )
+        if existing_bin is not None and is_agy_version_below_floor(existing_ver):
+            floor_err, floor_rem = format_agy_version_floor_error(existing_bin, str(existing_ver))
+            override_err = f"{floor_err} {floor_rem}"
         return {
             "ok": False,
             "bootstrapped": False,
             "agy_bin": None,
             "skipped_internal_binaries": skipped_internal,
-            "error": (
-                f"Explicit CC_AGY_CLI_BIN ({explicit_override}) is invalid or does not match pinned version; "
-                "unset CC_AGY_CLI_BIN to allow automatic installation."
-            ),
+            "error": override_err,
         }
 
     root = Path(plugin_root).resolve() if plugin_root is not None else DEFAULT_PLUGIN_ROOT.resolve()
@@ -1501,6 +1722,7 @@ def ensure_agy_cli_installed(
             }
         with _BINARY_PROBE_LOCK:
             _BINARY_PROBE_CACHE.clear()
+            _BINARY_CAPS_CACHE.clear()
             _VERSION_PROBE_CACHE.clear()
         resolved_py, skipped_py = resolve_agy_cli_binary(source)
         if resolved_py is None:
@@ -1511,11 +1733,22 @@ def ensure_agy_cli_installed(
                 "skipped_internal_binaries": skipped_py,
                 "error": f"Installed binary under {target_dir} did not pass external `agy` verification.",
             }
+        installed_py_ver = probe_agy_cli_version(resolved_py, env=source) or py_res.get("version")
+        if is_agy_version_below_floor(installed_py_ver):
+            floor_err, floor_rem = format_agy_version_floor_error(resolved_py, str(installed_py_ver))
+            return {
+                "ok": False,
+                "bootstrapped": True,
+                "agy_bin": None,
+                "version": installed_py_ver,
+                "skipped_internal_binaries": skipped_py,
+                "error": f"{floor_err} {floor_rem}",
+            }
         return {
             "ok": True,
             "bootstrapped": True,
             "agy_bin": resolved_py,
-            "version": py_res.get("version"),
+            "version": installed_py_ver,
             "skipped_internal_binaries": skipped_py,
         }
 
@@ -1565,6 +1798,8 @@ def ensure_agy_cli_installed(
 
     with _BINARY_PROBE_LOCK:
         _BINARY_PROBE_CACHE.clear()
+        _BINARY_CAPS_CACHE.clear()
+        _VERSION_PROBE_CACHE.clear()
 
     resolved_after, skipped_after = resolve_agy_cli_binary(source)
     if resolved_after is None:
@@ -1588,11 +1823,23 @@ def ensure_agy_cli_installed(
             except ValueError:
                 pass
 
+    installed_sh_ver = probe_agy_cli_version(resolved_after, env=source) or payload_ver
+    if is_agy_version_below_floor(installed_sh_ver):
+        floor_err, floor_rem = format_agy_version_floor_error(resolved_after, str(installed_sh_ver))
+        return {
+            "ok": False,
+            "bootstrapped": True,
+            "agy_bin": None,
+            "version": installed_sh_ver,
+            "skipped_internal_binaries": skipped_after,
+            "error": f"{floor_err} {floor_rem}",
+        }
+
     return {
         "ok": True,
         "bootstrapped": True,
         "agy_bin": resolved_after,
-        "version": payload_ver,
+        "version": payload_ver or installed_sh_ver,
         "skipped_internal_binaries": skipped_after,
     }
 
@@ -1610,14 +1857,16 @@ def _resolve_or_bootstrap_agy_bin(env: Mapping[str, str] | None = None) -> str:
     pinned_ver = _clean_env_str(source, "CC_AGY_CLI_VERSION")
     agy_bin, skipped_internal = resolve_agy_cli_binary(source)
     if agy_bin is not None:
-        if pinned_ver:
-            det_ver = probe_agy_cli_version(agy_bin, env=source)
-            if det_ver and det_ver != pinned_ver:
-                raise RuntimeError(
-                    f"Installed Antigravity CLI (`{agy_bin}`) has version {det_ver!r}, "
-                    f"which does not match pinned CC_AGY_CLI_VERSION={pinned_ver!r}. "
-                    f"Run `CC_AGY_CLI_VERSION={pinned_ver} python3 -m server.install --install-agy-cli`."
-                )
+        det_ver = probe_agy_cli_version(agy_bin, env=source)
+        if pinned_ver and det_ver and det_ver != pinned_ver:
+            raise RuntimeError(
+                f"Installed Antigravity CLI (`{agy_bin}`) has version {det_ver!r}, "
+                f"which does not match pinned CC_AGY_CLI_VERSION={pinned_ver!r}. "
+                f"Run `CC_AGY_CLI_VERSION={pinned_ver} python3 -m server.install --install-agy-cli`."
+            )
+        if det_ver and is_agy_version_below_floor(det_ver):
+            floor_err, floor_rem = format_agy_version_floor_error(agy_bin, det_ver)
+            raise RuntimeError(f"{floor_err} {floor_rem}")
         status_check = inspect_agy_cli_offline(source)
         if status_check.get("consumer_account_detected"):
             raise RuntimeError(f"{status_check['error']} {status_check['remediation']}")
@@ -2489,7 +2738,7 @@ def _run_stream_json_turn(
     if not prompt_text or not prompt_text.strip():
         raise ValueError("Worker prompt cannot be empty.")
     timeout_sec = max(0.05, float(timeout_seconds))
-    print_timeout_sec = max(5, int(round(timeout_sec)) + 15)
+    print_timeout_arg, watchdog_sec = _compute_print_timeout_and_watchdog(timeout_sec)
 
     cmd: list[str] = [
         *sandbox_prefix,
@@ -2501,8 +2750,11 @@ def _run_stream_json_turn(
         "--mode",
         mode,
         "--print-timeout",
-        f"{print_timeout_sec}s",
+        print_timeout_arg,
     ]
+    settings_enforced = mode == "plan" and supports_agy_settings_flag(agy_bin, env=env)
+    if settings_enforced:
+        cmd.extend(["--settings", _build_ephemeral_settings_json(allow_read_file=True)])
     if use_agy_sandbox:
         cmd.append("--sandbox")
     if skip_permissions:
@@ -2544,7 +2796,7 @@ def _run_stream_json_turn(
         timed_out_flag.set()
         _cancel_proc()
 
-    timer = threading.Timer(timeout_sec, _on_timeout)
+    timer = threading.Timer(watchdog_sec, _on_timeout)
     timer.daemon = True
     timer.start()
 
@@ -2579,9 +2831,10 @@ def _run_stream_json_turn(
     delta_text_parts: list[str] = []
     assistant_text_parts: list[str] = []
     final_result_obj: dict[str, Any] | None = None
+    final_result_event: dict[str, Any] | None = None
     got_result_frame = False
     auto_step_seq = -1
-    deadline = time.monotonic() + timeout_sec
+    deadline = time.monotonic() + watchdog_sec
 
     def _check_live_budgets() -> bool:
         if max_tool_calls is not None and max_tool_calls > 0:
@@ -2601,7 +2854,7 @@ def _run_stream_json_turn(
 
     def _process_ndjson_line(raw_line: bytes, *, allow_result: bool = True) -> str:
         """Parse one NDJSON line; return `'result'`, `'budget'`, or `''`."""
-        nonlocal resolved_conv_id, auto_step_seq, got_result_frame, final_result_obj
+        nonlocal resolved_conv_id, auto_step_seq, got_result_frame, final_result_obj, final_result_event
         line_str = raw_line.decode("utf-8", errors="replace").strip()
         if not line_str or not line_str.startswith("{"):
             return ""
@@ -2687,6 +2940,7 @@ def _run_stream_json_turn(
                     return "budget"
         elif evt_kind == "result" and allow_result:
             got_result_frame = True
+            final_result_event = evt
             res_payload = evt.get("result")
             if isinstance(res_payload, dict):
                 final_result_obj = res_payload
@@ -2763,8 +3017,19 @@ def _run_stream_json_turn(
         vertex_usage = convert_agy_usage_to_vertex(None)
         usage_from_result_snapshot = False
 
-    if timed_out_flag.is_set() and not budget_stop_reason and not got_result_frame:
-        err = TimeoutError(f"Antigravity CLI worker timed out after {timeout_sec:.1f}s")
+    finished_reason, finished_reason_err = _extract_finished_reason(
+        final_result_obj, final_result_event
+    )
+    if (
+        (timed_out_flag.is_set() and not got_result_frame)
+        or finished_reason == "print_timeout"
+    ) and not budget_stop_reason:
+        timeout_detail = (
+            f"Antigravity CLI worker timed out after {timeout_sec:.1f}s (finished_reason: print_timeout)"
+            if finished_reason == "print_timeout"
+            else f"Antigravity CLI worker timed out after {timeout_sec:.1f}s"
+        )
+        err = TimeoutError(timeout_detail)
         err.partial_usage = vertex_usage  # type: ignore[attr-defined]
         err.partial_usage_from_snapshot = usage_from_result_snapshot  # type: ignore[attr-defined]
         err.partial_step_usage_sum = step_usage_sum  # type: ignore[attr-defined]
@@ -2815,21 +3080,39 @@ def _run_stream_json_turn(
         }
 
     missing_envelope = final_result_obj is None and not streamed_text
-    has_non_error_result = got_result_frame and status_str != "ERROR" and not err_str
-    failed = (status_str == "ERROR") or bool(err_str) or missing_envelope or (proc.returncode != 0 and not has_non_error_result)
+    abnormal_finish = bool(finished_reason_err or finished_reason)
+    has_non_error_result = got_result_frame and status_str != "ERROR" and not err_str and not abnormal_finish
+    failed = (
+        (status_str == "ERROR")
+        or bool(err_str)
+        or abnormal_finish
+        or missing_envelope
+        or (proc.returncode != 0 and not has_non_error_result)
+    )
     if failed:
-        combined_err = (
-            err_str
-            or stderr_text
-            or (
-                "Antigravity CLI exited without emitting a result envelope"
-                if missing_envelope and proc.returncode == 0
-                else f"Antigravity CLI exited with code {proc.returncode}"
+        if finished_reason_err:
+            combined_err = finished_reason_err
+        elif finished_reason:
+            detail = err_str or stderr_text
+            combined_err = (
+                f"Antigravity CLI worker ended early (finished_reason: {finished_reason})"
+                + (f": {detail}" if detail else "")
             )
-        )
+        else:
+            combined_err = (
+                err_str
+                or stderr_text
+                or (
+                    "Antigravity CLI exited without emitting a result envelope"
+                    if missing_envelope and proc.returncode == 0
+                    else f"Antigravity CLI exited with code {proc.returncode}"
+                )
+            )
         return {
             "ok": False,
             "error": combined_err,
+            "finished_reason": finished_reason,
+            "settings_enforced": settings_enforced,
             "returncode": proc.returncode,
             "conversation_id": resolved_conv_id,
             "num_turns": num_turns,
@@ -2847,6 +3130,7 @@ def _run_stream_json_turn(
             stop_reason = "MAX_TOOL_CALLS_EXCEEDED"
     return {
         "ok": True,
+        "settings_enforced": settings_enforced,
         "text": response_text,
         "usage": vertex_usage,
         "step_usage_sum": step_usage_sum,
@@ -3041,7 +3325,13 @@ def _run_agy_cli_worker_impl(request: dict[str, Any], *, warm_pool_key: str) -> 
 
     cli_protocol = resolve_cli_protocol(env)
     if cli_protocol == "acp" and not is_cli_protocol_explicit(env):
-        if not supports_agy_acp(agy_bin, env=env):
+        # `agy acp` does not accept `--settings` (it ignores `settings.json`
+        # `permissions.allow`, but still honors `"toolPermission": "always-proceed"`).
+        # Route default read-only workers to `stream-json` when `--settings` is
+        # supported so CLI-level deny rules + `"toolPermission": "strict"` apply.
+        if read_only and supports_agy_settings_flag(agy_bin, env=env):
+            cli_protocol = "stream-json"
+        elif not supports_agy_acp(agy_bin, env=env):
             cli_protocol = "stream-json"
 
     from server.prewalk import (
@@ -3429,6 +3719,7 @@ def _run_agy_cli_worker_impl(request: dict[str, Any], *, warm_pool_key: str) -> 
         "stop_reason": stop_reason,
         **({"prewalk": prewalk_meta} if prewalk_meta is not None else {}),
         "containment": "agy_cli",
+        "settings_enforced": bool(read_only and cli_protocol == "stream-json" and supports_agy_settings_flag(agy_bin, env=env)),
         "containment_warning": sandbox.warning if (sandbox and not read_only) else None,
         **({"worker_sandbox": sandbox.summary()} if (sandbox and (not read_only or sandbox.backend)) else {}),
         "command_runs": [],
@@ -3454,11 +3745,12 @@ def _run_json_envelope_once(
     env: Mapping[str, str] | None = None,
     conversation_id: str | None = None,
     stop_event: threading.Event | None = None,
+    allow_read_file: bool = False,
 ) -> dict[str, Any]:
     if not prompt_text or not prompt_text.strip():
         raise ValueError("Worker prompt cannot be empty.")
     timeout_sec = max(0.05, float(timeout_seconds))
-    print_timeout_sec = max(5, int(round(timeout_sec)) + 15)
+    print_timeout_arg, watchdog_sec = _compute_print_timeout_and_watchdog(timeout_sec)
 
     from server.worker_sandbox import plan_worker_sandbox
 
@@ -3485,8 +3777,11 @@ def _run_json_envelope_once(
         "plan",
         "--disable-slash-commands",
         "--print-timeout",
-        f"{print_timeout_sec}s",
+        print_timeout_arg,
     ]
+    settings_enforced = supports_agy_settings_flag(agy_bin, env=env)
+    if settings_enforced:
+        cmd.extend(["--settings", _build_ephemeral_settings_json(allow_read_file=allow_read_file)])
     if model:
         cmd.extend(["--model", model])
     if effort:
@@ -3521,16 +3816,16 @@ def _run_json_envelope_once(
 
     try:
         if stop_event is None:
-            proc.wait(timeout=timeout_sec)
+            proc.wait(timeout=watchdog_sec)
         else:
-            wait_end = time.monotonic() + timeout_sec
+            wait_end = time.monotonic() + watchdog_sec
             while proc.poll() is None:
                 if stop_event.is_set():
                     timed_out_flag.set()
                     break
                 rem_w = wait_end - time.monotonic()
                 if rem_w <= 0:
-                    raise subprocess.TimeoutExpired(cmd, timeout_sec)
+                    raise subprocess.TimeoutExpired(cmd, watchdog_sec)
                 try:
                     proc.wait(timeout=min(0.05, rem_w))
                     break
@@ -3587,10 +3882,23 @@ def _run_json_envelope_once(
     else:
         vertex_usage = convert_agy_usage_to_vertex(None)
 
-    if timed_out_flag.is_set():
-        err = TimeoutError(f"Antigravity CLI request timed out after {timeout_sec:.1f}s")
+    finished_reason, finished_reason_err = _extract_finished_reason(parsed)
+    raw_conv = parsed.get("conversation_id") if isinstance(parsed, dict) else None
+    raw_turns = parsed.get("num_turns") if isinstance(parsed, dict) else None
+    conv_id_out = raw_conv.strip() if isinstance(raw_conv, str) and raw_conv.strip() else None
+    num_turns_out = raw_turns if isinstance(raw_turns, int) and not isinstance(raw_turns, bool) else 0
+
+    if timed_out_flag.is_set() or finished_reason == "print_timeout":
+        timeout_detail = (
+            f"Antigravity CLI request timed out after {timeout_sec:.1f}s (finished_reason: print_timeout)"
+            if finished_reason == "print_timeout"
+            else f"Antigravity CLI request timed out after {timeout_sec:.1f}s"
+        )
+        err = TimeoutError(timeout_detail)
         if any(vertex_usage.values()):
             err.partial_usage = vertex_usage  # type: ignore[attr-defined]
+        if conv_id_out:
+            err.partial_agy_conversation_id = conv_id_out  # type: ignore[attr-defined]
         raise err
 
     status_str = str(parsed.get("status") or "").upper() if isinstance(parsed, dict) else ""
@@ -3601,16 +3909,19 @@ def _run_json_envelope_once(
         elif parsed.get("is_error") is True and isinstance(parsed.get("result"), str):
             err_field = parsed["result"].strip()
 
-    raw_conv = parsed.get("conversation_id") if isinstance(parsed, dict) else None
-    raw_turns = parsed.get("num_turns") if isinstance(parsed, dict) else None
-    conv_id_out = raw_conv.strip() if isinstance(raw_conv, str) and raw_conv.strip() else None
-    num_turns_out = raw_turns if isinstance(raw_turns, int) and not isinstance(raw_turns, bool) else 0
-
     missing_json_envelope = parsed is None and not stdout_text
-    if proc.returncode != 0 or status_str == "ERROR" or missing_json_envelope:
-        return {
-            "ok": False,
-            "error": (
+    abnormal_finish = bool(finished_reason_err or finished_reason)
+    if proc.returncode != 0 or status_str == "ERROR" or abnormal_finish or missing_json_envelope:
+        if finished_reason_err:
+            err_msg = finished_reason_err
+        elif finished_reason:
+            detail = err_field or stderr_text
+            err_msg = (
+                f"Antigravity CLI request ended early (finished_reason: {finished_reason})"
+                + (f": {detail}" if detail else "")
+            )
+        else:
+            err_msg = (
                 err_field
                 or stderr_text
                 or stdout_text
@@ -3619,7 +3930,12 @@ def _run_json_envelope_once(
                     if missing_json_envelope and proc.returncode == 0
                     else f"Antigravity CLI exited with code {proc.returncode}"
                 )
-            ),
+            )
+        return {
+            "ok": False,
+            "error": err_msg,
+            "finished_reason": finished_reason,
+            "settings_enforced": settings_enforced,
             "usage": vertex_usage,
             "parsed": parsed,
             "conversation_id": conv_id_out,
@@ -3640,6 +3956,7 @@ def _run_json_envelope_once(
 
     return {
         "ok": True,
+        "settings_enforced": settings_enforced,
         "text": text_out,
         "usage": vertex_usage,
         "parsed": parsed,
@@ -3825,6 +4142,7 @@ def run_agy_cli_ask(request: dict[str, Any]) -> dict[str, Any]:
                             env=env,
                             conversation_id=resumed["conversation_id"],
                             stop_event=stop_evt,
+                            allow_read_file=bool(media_note),
                         )
                     except TimeoutError as exc:
                         forget_conversation(lookup_key, env)
@@ -3869,6 +4187,7 @@ def run_agy_cli_ask(request: dict[str, Any]) -> dict[str, Any]:
                         timeout_seconds=_next_attempt_timeout(),
                         env=env,
                         stop_event=stop_evt,
+                        allow_read_file=bool(media_note),
                     )
                 seen_ask_states: set[tuple[str, str | None]] = {(active_model, active_effort)}
                 for _retry_idx in range(2):
@@ -3901,6 +4220,7 @@ def run_agy_cli_ask(request: dict[str, Any]) -> dict[str, Any]:
                         timeout_seconds=_next_attempt_timeout(),
                         env=env,
                         stop_event=stop_evt,
+                        allow_read_file=bool(media_note),
                     )
             finally:
                 if media_note:
@@ -3949,6 +4269,7 @@ def run_agy_cli_ask(request: dict[str, Any]) -> dict[str, Any]:
             "reroute_note": reroute_note,
             "agy_conversation_id": conversation_id,
             "resumed_conversation": resumed is not None,
+            "settings_enforced": bool(out.get("settings_enforced")),
         }
     except TimeoutError as exc:
         merged_partial = convert_agy_usage_to_vertex(None)
@@ -4000,6 +4321,7 @@ def run_agy_cli_structured_writer(
             json_schema=json_schema,
             timeout_seconds=timeout_seconds,
             env=env,
+            allow_read_file=True,
         )
     else:
         budget_rule = (
@@ -4017,6 +4339,7 @@ def run_agy_cli_structured_writer(
                 json_schema=json_schema,
                 timeout_seconds=timeout_seconds,
                 env=env,
+                allow_read_file=False,
             )
 
     if not out["ok"]:
@@ -4043,6 +4366,7 @@ def _consume_writer_envelope(
     json_schema: dict[str, Any],
     timeout_seconds: float,
     env: Mapping[str, str] | None,
+    allow_read_file: bool = False,
 ) -> dict[str, Any]:
     cur_model = active_model
     cur_effort = active_effort
@@ -4068,6 +4392,7 @@ def _consume_writer_envelope(
             json_schema=cur_schema,
             timeout_seconds=timeout_seconds,
             env=env,
+            allow_read_file=allow_read_file,
         )
         if out["ok"]:
             return _with_failed_usage(out)

@@ -21,8 +21,10 @@ from unittest import mock
 import pytest
 
 from server.agy_cli import (
+    _BINARY_CAPS_CACHE,
     _BINARY_PROBE_CACHE,
     _MODEL_FALLBACK_CACHE,
+    _VERSION_PROBE_CACHE,
     build_agy_subprocess_env,
     convert_agy_usage_to_vertex,
     ensure_agy_cli_installed,
@@ -84,6 +86,9 @@ def _make_mock_external_agy(bin_path: Path, extra_python_logic: str = "") -> Pat
             if "--help" in argv or "-h" in argv:
                 sys.stderr.write("Usage: agy [options]\\n  --output-format string\\n  --mode string\\n  --json-schema string\\n")
                 raise SystemExit(0)
+            if "--version" in argv or "-version" in argv:
+                sys.stdout.write("1.5.18\\n")
+                raise SystemExit(0)
             """
         ).lstrip()
         + "\n"
@@ -110,9 +115,13 @@ def _init_git_repo(repo_dir: Path) -> Path:
 @pytest.fixture(autouse=True)
 def _clear_agy_caches():
     _BINARY_PROBE_CACHE.clear()
+    _BINARY_CAPS_CACHE.clear()
+    _VERSION_PROBE_CACHE.clear()
     _MODEL_FALLBACK_CACHE.clear()
     yield
     _BINARY_PROBE_CACHE.clear()
+    _BINARY_CAPS_CACHE.clear()
+    _VERSION_PROBE_CACHE.clear()
     _MODEL_FALLBACK_CACHE.clear()
 
 
@@ -1641,6 +1650,9 @@ argv = sys.argv[1:]
 if "--help" in argv:
     sys.stdout.write("Antigravity CLI\\n  --output-format string\\n")
     raise SystemExit(0)
+if "--version" in argv:
+    sys.stdout.write("1.5.18\\n")
+    raise SystemExit(0)
 _ = sys.stdin.read()
 mode = os.environ.get("FAKE_GRANDCHILD_MODE", "result_then_exit")
 p = subprocess.Popen(["sleep", "30"], start_new_session=True)
@@ -1727,6 +1739,9 @@ import json, os, signal, sys, time
 argv = sys.argv[1:]
 if "--help" in argv:
     sys.stdout.write("Antigravity CLI\\n  --output-format string\\n")
+    raise SystemExit(0)
+if "--version" in argv:
+    sys.stdout.write("1.5.18\\n")
     raise SystemExit(0)
 _ = sys.stdin.read()
 def _on_term(_sig, _frm):
@@ -1843,6 +1858,9 @@ import json, pathlib, sys, time
 argv = sys.argv[1:]
 if "--help" in argv:
     sys.stdout.write("Antigravity CLI\\n  --output-format string\\n")
+    raise SystemExit(0)
+if "--version" in argv:
+    sys.stdout.write("1.5.18\\n")
     raise SystemExit(0)
 _ = sys.stdin.read()
 sf = pathlib.Path({str(state_file)!r})

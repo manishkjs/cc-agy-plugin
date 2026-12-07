@@ -79,6 +79,9 @@ def _make_fake_agy(bin_path: Path, body: str) -> Path:
         "argv = sys.argv[1:]\n"
         'if "--help" in argv or "-h" in argv:\n'
         '    sys.stderr.write("Usage: agy [options]\\n  --output-format string\\n  --mode string\\n")\n'
+        "    raise SystemExit(0)\n"
+        'if "--version" in argv or "-version" in argv:\n'
+        '    sys.stdout.write("1.5.18\\n")\n'
         "    raise SystemExit(0)\n" + textwrap.dedent(body)
     )
     bin_path.parent.mkdir(parents=True, exist_ok=True)

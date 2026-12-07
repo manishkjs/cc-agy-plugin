@@ -395,18 +395,39 @@ def run_doctor(
                 "set `CC_AGY_VERTEX_BASE_URL` or `CC_AGY_GEMINI_BASE_URL`."
             )
         if auth_mode == "gemini_enterprise":
-            from server.agy_cli import inspect_agy_cli_offline
+            from server.agy_cli import (
+                MIN_SUPPORTED_AGY_CLI_VERSION,
+                format_agy_version_floor_error,
+                inspect_agy_cli_offline,
+                is_agy_version_below_floor,
+                supports_agy_settings_flag,
+            )
 
             ent_check = inspect_agy_cli_offline(active_env)
             detected_agy_ver = ent_check.get("version")
+            pinned_agy_ver = ent_check.get("pinned_version")
             if (
-                detected_agy_ver is None
-                and ent_check.get("agy_bin")
+                ent_check.get("agy_bin")
+                and (
+                    detected_agy_ver is None
+                    or is_agy_version_below_floor(detected_agy_ver)
+                    or (pinned_agy_ver and detected_agy_ver != pinned_agy_ver)
+                )
                 and (probe_oidc or allow_pending_login or not os.environ.get("PYTEST_CURRENT_TEST"))
             ):
                 from server.agy_cli import probe_agy_cli_version
 
-                detected_agy_ver = probe_agy_cli_version(ent_check.get("agy_bin"), env=active_env)
+                probed_ver = probe_agy_cli_version(ent_check.get("agy_bin"), env=active_env)
+                if probed_ver:
+                    # Recompute from the single offline-status source of truth now that
+                    # `_VERSION_PROBE_CACHE` holds the live `agy --version` result.
+                    ent_check = inspect_agy_cli_offline(active_env)
+                    detected_agy_ver = ent_check.get("version") or probed_ver
+            version_unsupported = bool(
+                ent_check.get("version_unsupported")
+                or (ent_check.get("binary_found") and is_agy_version_below_floor(detected_agy_ver))
+            )
+            version_mismatch = bool(ent_check.get("version_mismatch"))
             ent_cred_source = str(ent_check.get("credential_source") or "") or None
             comp_proj = ent_check.get("companion_project")
             if isinstance(comp_proj, str) and comp_proj.strip() and not active_project_id:
@@ -424,6 +445,12 @@ def run_doctor(
                 "agy_bin": ent_check.get("agy_bin"),
                 "version": detected_agy_ver,
                 "pinned_version": ent_check.get("pinned_version"),
+                "min_supported_version": MIN_SUPPORTED_AGY_CLI_VERSION,
+                "version_unsupported": version_unsupported,
+                "settings_supported": bool(
+                    ent_check.get("agy_bin")
+                    and supports_agy_settings_flag(ent_check.get("agy_bin"), env=active_env)
+                ),
                 "managed_bin_path": ent_check.get("managed_bin_path"),
                 "auth_configured": bool(ent_check.get("auth_configured")),
                 "consumer_account_detected": bool(ent_check.get("consumer_account_detected")),
@@ -474,17 +501,35 @@ def run_doctor(
                     and not ent_check.get("auth_configured")
                     and not ent_check.get("consumer_account_detected")
                     and not ent_check.get("adc_seat_error")
+                    and not version_mismatch
+                    and not version_unsupported
                 )
                 if only_pending_signin:
                     agy_cli_info["pending_login"] = True
                     warnings.append(
                         str(ent_check.get("error") or "One-time Antigravity CLI sign-in is still pending.")
                     )
+                    if ent_check.get("remediation"):
+                        remediations.append(str(ent_check["remediation"]))
+                elif version_unsupported and ent_check.get("agy_bin") and detected_agy_ver:
+                    floor_err, floor_rem = format_agy_version_floor_error(
+                        ent_check["agy_bin"], str(detected_agy_ver)
+                    )
+                    auth_ok = False
+                    issues.append(floor_err)
+                    remediations.append(floor_rem)
                 else:
                     auth_ok = False
                     issues.append(str(ent_check.get("error") or "Gemini Enterprise `agy` CLI sign-in is missing."))
-                if ent_check.get("remediation"):
-                    remediations.append(str(ent_check["remediation"]))
+                    if ent_check.get("remediation"):
+                        remediations.append(str(ent_check["remediation"]))
+            elif version_unsupported and ent_check.get("agy_bin") and detected_agy_ver:
+                floor_err, floor_rem = format_agy_version_floor_error(
+                    ent_check["agy_bin"], str(detected_agy_ver)
+                )
+                auth_ok = False
+                issues.append(floor_err)
+                remediations.append(floor_rem)
             elif not ent_check.get("tier_verified_enterprise"):
                 warnings.append(
                     "Antigravity CLI sign-in is present, but `cache/onboarding.json` does not yet record "
