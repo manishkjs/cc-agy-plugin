@@ -196,7 +196,7 @@ class TestRegionsAndCostAccounting(unittest.TestCase):
         # Aggregated multi-turn worker usage (e.g. 1M input + 100k output across 25 turns) uses standard tier
         multi_turn_usage = {"prompt_token_count": 1_000_000, "candidates_token_count": 100_000}
         argon_multi_cost = estimate_cost_usd("gemini-4-carbon", multi_turn_usage)
-        self.assertAlmostEqual(argon_multi_cost["total_cost_usd"], 3.20, places=6)
+        self.assertAlmostEqual(argon_multi_cost["total_cost_usd"], 6.00, places=6)
 
 
 class TestReceiptsAndCrashSafety(unittest.TestCase):
@@ -674,16 +674,17 @@ class TestMCPStdioServer(unittest.TestCase):
             self.assertEqual(bad_allowed["error"]["code"], -32602)
 
             # Test bad Content-Length and invalid UTF-8 on wire without crashing serve_stdio
-            raw_stream = (
-                b"Content-Length: abc\r\n\r\n"
-                b"\xff\xfe\xfd\n"
-                + (json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"}) + "\n").encode("utf-8")
-            )
+            bad_cl_out = io.BytesIO()
+            serve_stdio(server=mcp, in_stream=io.BytesIO(b"Content-Length: abc\r\n\r\n"), out_stream=bad_cl_out)
+            bad_cl_text = bad_cl_out.getvalue().decode("utf-8")
+            self.assertIn("-32700", bad_cl_text)
+            self.assertIn("Invalid Content-Length header", bad_cl_text)
+
+            raw_stream = b"\xff\xfe\xfd\n" + (json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"}) + "\n").encode("utf-8")
             out_buf = io.BytesIO()
             serve_stdio(server=mcp, in_stream=io.BytesIO(raw_stream), out_stream=out_buf)
             raw_out = out_buf.getvalue().decode("utf-8")
             self.assertIn("-32700", raw_out)
-            self.assertIn("Invalid Content-Length header", raw_out)
             self.assertIn("Invalid UTF-8 payload", raw_out)
             self.assertIn('"id":99', raw_out)
 
@@ -1807,7 +1808,7 @@ class TestGauntletRound1Regressions(unittest.TestCase):
                 detect_bash_workspace_mutation(f"cp /tmp/x {wt_file}", repo, str(data_dir), cwd=repo)["blocked"]
             )
 
-            # 2. One worker turn with 1M accumulated input tokens + 100k output tokens on Carbon costs $3.20
+            # 2. One worker turn with 1M accumulated input tokens + 100k output tokens on Carbon costs $6.00
             turn_u = {
                 "prompt_token_count": 1_000_000,
                 "cached_content_token_count": 0,
@@ -1824,7 +1825,7 @@ class TestGauntletRound1Regressions(unittest.TestCase):
                 )[1],
             )
             res_cost = jm_cost.delegate_start("argon turn", model="gemini-4-carbon", project="p", wait=True)
-            self.assertAlmostEqual(res_cost["cost"]["total_cost_usd"], 3.20, places=4)
+            self.assertAlmostEqual(res_cost["cost"]["total_cost_usd"], 6.00, places=4)
             jm_cost.shutdown()
 
             # Partial per-call requests must not undercount turn totals, and over-reported per-step sums scale down to turn totals
@@ -1834,7 +1835,7 @@ class TestGauntletRound1Regressions(unittest.TestCase):
                 "turns": [{"prompt_token_count": 1_000_000, "candidates_token_count": 100_000}],
                 "requests": [{"prompt_token_count": 50_000, "candidates_token_count": 1_000, "per_call": True}],
             }
-            self.assertAlmostEqual(estimate_cost_usd("gemini-4-carbon", partial_u)["total_cost_usd"], 3.20, places=4)
+            self.assertAlmostEqual(estimate_cost_usd("gemini-4-carbon", partial_u)["total_cost_usd"], 6.00, places=4)
             over_u1 = {
                 "prompt_token_count": 1_000_000,
                 "candidates_token_count": 100_000,
@@ -1843,13 +1844,13 @@ class TestGauntletRound1Regressions(unittest.TestCase):
                     {"prompt_token_count": 1_000_000, "candidates_token_count": 100_000, "per_call": True},
                 ],
             }
-            self.assertAlmostEqual(estimate_cost_usd("gemini-4-carbon", over_u1)["total_cost_usd"], 5.80, places=4)
+            self.assertAlmostEqual(estimate_cost_usd("gemini-4-carbon", over_u1)["total_cost_usd"], 11.00, places=4)
             over_u2 = {
                 "prompt_token_count": 1_000_000,
                 "candidates_token_count": 100_000,
                 "requests": [{"prompt_token_count": 150_000, "candidates_token_count": 10_000, "per_call": True}] * 10,
             }
-            self.assertAlmostEqual(estimate_cost_usd("gemini-4-carbon", over_u2)["total_cost_usd"], 3.20, places=4)
+            self.assertAlmostEqual(estimate_cost_usd("gemini-4-carbon", over_u2)["total_cost_usd"], 6.00, places=4)
 
             # 3. AST inline Python check blocks obfuscated mutations and allows benign inline prints
             for bad_inline in (

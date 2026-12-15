@@ -84,7 +84,7 @@
   <rect class="box-worker" x="774" y="84" width="318" height="312"/>
   <rect class="hdr-worker" x="780" y="90" width="306" height="48"/>
   <text class="card-title" x="794" y="112">3. Worker: Antigravity SDK</text>
-  <text class="card-badge" x="794" y="129">Gemini 3.1 Pro / 3.5 Lite / 3.8 Flash / 4 Argon</text>
+  <text class="card-badge" x="794" y="129">Gemini 4 Hydrogen / Neon / Carbon</text>
 
   <text class="body-bold" x="792" y="162">Isolated Repo Copy (Git-Level Isolation):</text>
   <text class="body-text" x="792" y="182">• Standalone git repo copy (or in_place)</text>

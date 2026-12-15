@@ -11,8 +11,12 @@ permissions:
 
 jobs:
   validate:
-    name: Validate manifests, lint, docs, and parallel tests
+    name: Validate manifests, lint, docs, and parallel tests (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11"]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -20,15 +24,19 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
 
       - name: Install package, linter, and parallel test runner
         run: |
           python -m pip install -e ".[antigravity,dev]"
-          python -m pip install "git+https://github.com/vamsiramakrishnan/straitjacket.git@88b2af0511b426b9402010fc6568b20fbd9838c4"
+          if [[ "${{ matrix.python-version }}" != "3.10" ]]; then
+            python -m pip install "git+https://github.com/vamsiramakrishnan/straitjacket.git@88b2af0511b426b9402010fc6568b20fbd9838c4"
+          fi
 
-      - name: Static lint check (ruff undefined names and syntax)
-        run: python -m ruff check server scripts --select E9,F63,F7,F82
+      - name: Static lint check (ruff undefined names, syntax, and unused locals)
+        run: |
+          python -m ruff check server scripts --select E9,F63,F7,F82,F841
+          python -m ruff check tests --select E9,F63,F7,F82
 
       - name: Validate plugin manifests, AST invariants, and documentation sync
         run: bash scripts/validate.sh
@@ -55,10 +63,10 @@ jobs:
       - name: Install package and test dependencies
         run: python -m pip install -e ".[dev]"
 
-      - name: Verify cross-platform imports, wheel assets, and FTUX / GE lock invariants
+      - name: Verify cross-platform imports, wheel assets, and core portability tests
         run: |
           python scripts/lint_ast.py
-          python -m pytest -q tests/test_ftux_and_decision_guide.py
+          python -m pytest -q tests/test_ftux_and_decision_guide.py tests/test_audit_hardening.py
 
   harness-contracts:
     name: Harness contract (${{ matrix.harness }}, ${{ matrix.os }})
@@ -90,6 +98,13 @@ jobs:
 
       - name: Install package and test dependencies
         run: python -m pip install -e ".[dev]"
+
+      - name: Syntax-check OpenCode TypeScript files (Node type stripping)
+        if: matrix.harness == 'opencode'
+        run: |
+          for f in opencode-plugin/*.ts; do
+            node --check "$f"
+          done
 
       - name: Run ${{ matrix.harness }} loading contract
         run: python -m pytest -q -rs -p no:cacheprovider tests/test_harness_contracts.py -k "${{ matrix.harness }}"

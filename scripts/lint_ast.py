@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Zero-dependency AST static linter for `server/` and `scripts/`.
 
-Enforces core Google Python Style Guide (`go/pystyle`) safety invariants on every
-`scripts/validate.sh` run without requiring external packages:
+Enforces core Google Python Style Guide (https://google.github.io/styleguide/pyguide.html)
+safety invariants on every `scripts/validate.sh` run without requiring external packages:
 1. Valid Python 3.10+ syntax across all `server/*.py` and `scripts/*.py` modules.
-2. Zero bare `except:` clauses (`go/pystyle` S2.4).
-3. Zero mutable default arguments (`[]`, `{}`, `set()` literals in `def`, `go/pystyle` S2.12).
+2. Zero bare `except:` clauses (pyguide S2.4) and no new unannotated `except Exception: pass`.
+3. Zero mutable default arguments (`[]`, `{}`, `set()` literals in `def`, pyguide S2.12).
 4. Zero duplicate constant keys in dictionary literals.
 5. Sub-100ms cold-start guard: `scripts/pre_tool_guard.py` must not import heavy
    server modules (`server.jobs`, `server.receipts`, `server.regions`) at top level.
@@ -17,6 +17,7 @@ import ast
 import builtins
 from pathlib import Path
 import sys
+from types import MappingProxyType
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 _BUILTINS: frozenset[str] = frozenset(dir(builtins)) | frozenset(
@@ -25,6 +26,31 @@ _BUILTINS: frozenset[str] = frozenset(dir(builtins)) | frozenset(
 _MUTABLE_CALL_NAMES: frozenset[str] = frozenset({"list", "dict", "set", "bytearray"})
 _FORBIDDEN_HOOK_TOP_IMPORTS: frozenset[str] = frozenset(
     {"server.jobs", "server.receipts", "server.regions", "server.agy_runner"}
+)
+_SILENT_EXCEPT_ALLOW_MARKER = "allow-silent-except:"
+# Ratchet ceiling for pre-existing unannotated `except Exception: pass` blocks.
+# New blocks must catch a specific exception, log, or carry `# allow-silent-except: <reason>`.
+_SILENT_EXCEPT_BASELINE: MappingProxyType[str, int] = MappingProxyType(
+    {
+        "scripts/session_start.py": 1,
+        "scripts/user_prompt_submit.py": 2,
+        "server/agy_acp.py": 4,
+        "server/agy_cli.py": 11,
+        "server/agy_login.py": 1,
+        "server/agy_runner.py": 13,
+        "server/batch_runner.py": 1,
+        "server/doctor.py": 5,
+        "server/genai_client.py": 1,
+        "server/guard_prompt_lint.py": 1,
+        "server/job_salvage_mixin.py": 6,
+        "server/jobs.py": 9,
+        "server/main.py": 4,
+        "server/mcp_stdio.py": 7,
+        "server/receipts.py": 1,
+        "server/repo_map.py": 1,
+        "server/telemetry.py": 1,
+        "server/writers.py": 3,
+    }
 )
 
 
@@ -53,9 +79,27 @@ def lint_file(path: Path, rel_str: str) -> list[str]:
                     "(regresses PreToolUse cold-start latency)"
                 )
 
+    source_lines = source.splitlines()
+    unannotated_silent_lines: list[int] = []
+
     for node in ast.walk(tree):
-        if isinstance(node, ast.ExceptHandler) and node.type is None:
-            errors.append(f"{rel_str}:{node.lineno}: bare `except:` is forbidden (catch specific exceptions)")
+        if isinstance(node, ast.ExceptHandler):
+            if node.type is None:
+                errors.append(f"{rel_str}:{node.lineno}: bare `except:` is forbidden (catch specific exceptions)")
+            elif (
+                isinstance(node.type, ast.Name)
+                and node.type.id == "Exception"
+                and len(node.body) == 1
+                and isinstance(node.body[0], ast.Pass)
+            ):
+                handler_line = source_lines[node.lineno - 1] if 0 < node.lineno <= len(source_lines) else ""
+                pass_lineno = node.body[0].lineno
+                pass_line = source_lines[pass_lineno - 1] if 0 < pass_lineno <= len(source_lines) else ""
+                if (
+                    _SILENT_EXCEPT_ALLOW_MARKER not in handler_line
+                    and _SILENT_EXCEPT_ALLOW_MARKER not in pass_line
+                ):
+                    unannotated_silent_lines.append(node.lineno)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             defaults = list(node.args.defaults) + [
                 d for d in node.args.kw_defaults if d is not None
@@ -77,6 +121,15 @@ def lint_file(path: Path, rel_str: str) -> list[str]:
                             f"{rel_str}:{key_node.lineno}: duplicate dictionary key {key_node.value!r}"
                         )
                     seen_keys.add(sig)
+
+    allowed_silent = _SILENT_EXCEPT_BASELINE.get(rel_str, 0)
+    if len(unannotated_silent_lines) > allowed_silent:
+        lines_str = ", ".join(str(ln) for ln in sorted(unannotated_silent_lines))
+        errors.append(
+            f"{rel_str}: {len(unannotated_silent_lines)} unannotated `except Exception: pass` "
+            f"(baseline {allowed_silent}; lines {lines_str}). Narrow the exception, log, or add "
+            "`# allow-silent-except: <reason>`."
+        )
 
     defined_names: set[str] = set()
     for node in ast.walk(tree):

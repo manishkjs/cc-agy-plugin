@@ -25,13 +25,11 @@ def _sanitize_server_sys_path() -> None:
     server_abs = os.path.abspath(str(SERVER_DIR))
     plugin_abs = os.path.abspath(str(PLUGIN_ROOT))
     cleaned: list[str] = [str(PLUGIN_ROOT)]
-    deferred: list[str] = []
     for entry in sys.path:
         abs_e = os.path.abspath(entry) if entry else cwd_abs
         if abs_e == plugin_abs:
             continue
         if abs_e in (cwd_abs, server_abs) or abs_e in raw_pypath:
-            deferred.append(entry)
             continue
         cleaned.append(entry)
     sys.path[:] = cleaned
@@ -45,6 +43,16 @@ def _safe_has_spec(module_name: str) -> bool:
         return importlib.util.find_spec(module_name) is not None
     except (ImportError, ValueError, AttributeError):
         return False
+
+
+def _reexec_python(python_bin: str) -> None:
+    """Replace the current process with `python_bin`, waiting on Windows where `os.execv` exits early."""
+    os.environ["_CC_AGY_REEXEC"] = "1"
+    if sys.platform == "win32":
+        import subprocess
+
+        raise SystemExit(subprocess.call([python_bin, *sys.argv]))
+    os.execv(python_bin, [python_bin, *sys.argv])
 
 
 def _maybe_reexec_into_sdk_venv() -> None:
@@ -64,8 +72,7 @@ def _maybe_reexec_into_sdk_venv() -> None:
         except OSError:
             same = False
         if not same:
-            os.environ["_CC_AGY_REEXEC"] = "1"
-            os.execv(str(target), [str(target), *sys.argv])
+            _reexec_python(str(target))
         return
 
     # When running on a Gemini Enterprise subscription via the standalone `agy` CLI,
@@ -103,8 +110,7 @@ def _maybe_reexec_into_sdk_venv() -> None:
 
     resolved = resolve_sdk_python(PLUGIN_ROOT)
     if resolved != (sys.executable or "") and Path(resolved).is_file() and python_has_plugin_sdks(resolved):
-        os.environ["_CC_AGY_REEXEC"] = "1"
-        os.execv(resolved, [resolved, *sys.argv])
+        _reexec_python(resolved)
 
     auto_boot = (os.environ.get("CC_AGY_AUTO_BOOTSTRAP") or "1").strip().lower()
     if auto_boot not in ("0", "false", "no", "off") and "PYTEST_CURRENT_TEST" not in os.environ:
@@ -122,8 +128,7 @@ def _maybe_reexec_into_sdk_venv() -> None:
         )
         boot_py = str(boot.get("python_bin") or "")
         if boot.get("ok") and boot_py and Path(boot_py).is_file():
-            os.environ["_CC_AGY_REEXEC"] = "1"
-            os.execv(boot_py, [boot_py, *sys.argv])
+            _reexec_python(boot_py)
         if boot.get("error"):
             sys.stderr.write(f"[cc-agy-plugin] {boot['error']}\n")
 
@@ -133,36 +138,54 @@ def _start_background_sdk_bootstrap() -> None:
     import subprocess
     import time
 
+    from server import file_lock
     from server.runtime_env import managed_venv_dir
 
     venv_dir = managed_venv_dir(os.environ)
     marker = venv_dir.parent / "venv-bootstrap.started"
+    lock_path = venv_dir.parent / "venv-bootstrap.lock"
+    bootstrap_code = (
+        "import sys; from pathlib import Path; ok = False\n"
+        "try:\n"
+        "    sys.path.insert(0, sys.argv[1])\n"
+        "    from server.runtime_env import ensure_sdk_venv\n"
+        "    result = ensure_sdk_venv(Path(sys.argv[1]), output_fn=print); print(result, flush=True)\n"
+        "    ok = bool(isinstance(result, dict) and result.get('ok'))\n"
+        "finally:\n"
+        "    if not ok:\n"
+        "        Path(sys.argv[2]).unlink(missing_ok=True)\n"
+    )
     try:
-        if marker.is_file() and time.time() - marker.stat().st_mtime < 15 * 60:
-            return
         marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(str(os.getpid()), encoding="utf-8")
-        log_path = venv_dir.parent / "venv-bootstrap.log"
-        with open(os.devnull, "rb") as devnull, open(log_path, "ab") as log:
-            subprocess.Popen(
-                [
-                    sys.executable,
-                    "-c",
-                    "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
-                    "from server.runtime_env import ensure_sdk_venv; "
-                    "result = ensure_sdk_venv(Path(sys.argv[1]), output_fn=print); print(result, flush=True); "
-                    # A failed build must not block the next start's retry for 15 minutes.
-                    "result.get('ok') or Path(sys.argv[2]).unlink(missing_ok=True)",
-                    str(PLUGIN_ROOT),
-                    str(marker),
-                ],
-                cwd=str(PLUGIN_ROOT),
-                stdin=devnull,
-                stdout=log,
-                stderr=log,
-                start_new_session=True,
-                close_fds=True,
-            )
+        with open(lock_path, "a+b") as lock_file:
+            try:
+                file_lock.flock(lock_file, file_lock.LOCK_EX | file_lock.LOCK_NB)
+            except OSError:
+                return
+            try:
+                if marker.is_file() and time.time() - marker.stat().st_mtime < 15 * 60:
+                    return
+                marker.write_text(str(os.getpid()), encoding="utf-8")
+                log_path = venv_dir.parent / "venv-bootstrap.log"
+                try:
+                    with open(os.devnull, "rb") as devnull, open(log_path, "ab") as log:
+                        subprocess.Popen(
+                            [sys.executable, "-c", bootstrap_code, str(PLUGIN_ROOT), str(marker)],
+                            cwd=str(PLUGIN_ROOT),
+                            stdin=devnull,
+                            stdout=log,
+                            stderr=log,
+                            start_new_session=True,
+                            close_fds=True,
+                        )
+                except OSError:
+                    marker.unlink(missing_ok=True)
+                    raise
+            finally:
+                try:
+                    file_lock.flock(lock_file, file_lock.LOCK_UN)
+                except OSError:
+                    pass
         sys.stderr.write(
             f"[cc-agy-plugin] Setting up the Python SDKs in the background (log: {log_path}); "
             "SDK-backed modes work after `/reload-plugins` (or a restart) once it finishes.\n"
@@ -200,26 +223,41 @@ def main() -> int:
             return
         _shutting_down = True
         try:
-            server.job_manager.mark_running_interrupted()
-        except Exception:
-            pass
-        try:
-            server.job_manager.shutdown(wait=False)
-        except Exception:
-            pass
+            try:
+                server.job_manager.mark_running_interrupted()
+            except Exception:
+                pass
+            try:
+                server.job_manager.shutdown(wait=False)
+            except Exception:
+                pass
+        finally:
+            # Restore OS default handlers after cleanup so a subsequent SIGTERM can still kill
+            # the process if Python blocks joining a stuck thread after `main()` returns (and
+            # avoids keeping SIG_IGN across exec() into child processes during salvage).
+            try:
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                if hasattr(signal, "SIGHUP"):
+                    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+            except (OSError, ValueError):
+                pass
 
     def _on_sigterm(signum: int, frame: object) -> None:
-        _record_unfinished()
+        if _shutting_down:
+            return
+        # Unwind via SystemExit so locks held by the main thread release before `finally` runs cleanup.
         raise SystemExit(128 + signum)
 
     atexit.register(_record_unfinished)
     signal.signal(signal.SIGTERM, _on_sigterm)
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, _on_sigterm)
-    serve_stdio(server)
-    # Record unfinished jobs and terminate active workers right when stdin closes. The atexit hook alone
-    # is too late: Python joins ThreadPoolExecutor worker threads before atexit handlers run.
-    _record_unfinished()
+    try:
+        serve_stdio(server)
+    finally:
+        # Record unfinished jobs and terminate active workers right when stdin closes or on signal exit.
+        # The atexit hook alone is too late: Python joins ThreadPoolExecutor worker threads before atexit runs.
+        _record_unfinished()
     return 0
 
 

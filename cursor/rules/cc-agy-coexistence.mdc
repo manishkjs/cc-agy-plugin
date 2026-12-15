@@ -5,7 +5,7 @@ alwaysApply: false
 
 # Gemini & Antigravity MCP Tools (`cc-agy-plugin`)
 
-The `agy` (or `vertex`) MCP server executes repository-scale reads, multimodal visual/spec analysis, and isolated git worktree implementations on Gemini (`gemini-flash-next`, `gemini-4-argon`, `gemini-4-carbon`), returning compact structured digests so parent context stays lean:
+The `agy` (or `vertex`) MCP server executes repository-scale reads, multimodal visual/spec analysis, and isolated git worktree implementations on Gemini (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`), returning compact structured digests so parent context stays lean:
 
 - **Multi-file implementation with a clear plan**: `delegate_file_batch(plan_path="/tmp/<task>-plan.json")`.
 - **Scoped implementation, test fixing, or open-ended repo investigation**: `delegate_start(prompt=..., allowed_paths=[...], acceptance=[...], wait=true)`.

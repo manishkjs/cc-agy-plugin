@@ -62,9 +62,6 @@ GLOBAL_ONLY_MODELS: frozenset[str] = frozenset(
         "gemini-4-carbon-medium",
         "gemini-4-carbon-low",
         "gemini-4-carbon-zero",
-        "carbon-g",
-        "carbon-g-zero",
-        "bon-experiment-arm-226",
         "gemini-4-hydrogen",
         "hydrogen",
         "gemini-4-hydrogen-xhigh",
@@ -100,8 +97,6 @@ LONG_DECODE_MODELS: frozenset[str] = frozenset(
         "gemini-4-carbon-medium",
         "gemini-4-carbon-low",
         "gemini-4-carbon-zero",
-        "carbon-g",
-        "carbon-g-zero",
     }
 )
 
@@ -158,7 +153,7 @@ DEFAULT_FLASH_MODEL = DEFAULT_FAST_MODEL
 # Default frontier worker model (cost_profile quality, prewalk guide, and advisor).
 DEFAULT_FRONTIER_MODEL = "gemini-4-carbon"
 # Step-up model when a Hydrogen turn fails its checks (balanced profile).
-DEFAULT_ESCALATION_MODEL = "gemini-4-carbon-zero"
+DEFAULT_ESCALATION_MODEL = "gemini-4-neon"
 
 
 def is_fast_workhorse_model(model: str | None) -> bool:
@@ -197,8 +192,6 @@ def normalize_wire_model_name(model: str, *, custom_gateway: bool = False) -> st
         "gemini-4-carbon-low",
         "gemini-4-carbon-medium",
         "gemini-4-carbon-high",
-        "carbon-g-zero",
-        "carbon-g",
     ):
         return "gemini-4-carbon"
     if low in (

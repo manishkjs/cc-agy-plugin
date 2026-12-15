@@ -337,7 +337,7 @@ def test_delegate_start_forwards_prewalk_and_records_it_on_the_receipt(tmp_path:
 
 
 # ---------------------------------------------------------------------------
-# SDK path (google.antigravity over Vertex-wire gateways such as Cloud Code PA)
+# SDK path (google.antigravity over Vertex-wire gateways)
 # ---------------------------------------------------------------------------
 
 

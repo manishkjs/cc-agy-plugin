@@ -362,7 +362,10 @@ _OPENAI_CODEX = _openai_codex_cli()
 
 
 def test_codex_server_block_is_valid_toml() -> None:
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        tomllib = pytest.importorskip("tomli")
 
     raw = build_codex_server_block(name="agy", python_bin="/py", profile="economy")
     parsed = tomllib.loads(raw)
@@ -848,7 +851,10 @@ def test_validate_script_passes_end_to_end(tmp_path: Path) -> None:
 
 
 def test_codex_strict_flag_is_written_into_the_mcp_env(tmp_path: Path) -> None:
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        tomllib = pytest.importorskip("tomli")
 
     from server import install
 

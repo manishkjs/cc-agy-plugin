@@ -28,6 +28,7 @@ import threading
 import time
 from typing import Any, Callable
 import uuid
+import weakref
 
 from server import file_lock as fcntl
 
@@ -67,7 +68,7 @@ DIGEST_TAIL_TASKS = 3  # only the first few failures carry a full tail; the rest
 DIGEST_CHAR_BUDGET = 2_400  # ~600 tokens
 SHARED_CONTEXT_CAP_BYTES = 200_000
 RESUMABLE_KINDS = frozenset({"file_batch", "draft_document", "write_tests_from_cases", "replicate_edit"})
-_PLAN_LOCKS: dict[str, threading.Lock] = {}
+_PLAN_LOCKS: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
 _PLAN_LOCKS_GUARD = threading.Lock()
 
 

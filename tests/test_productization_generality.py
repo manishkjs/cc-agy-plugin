@@ -368,7 +368,7 @@ def test_smart_escalation_preserves_flash_for_unrelated_second_task(
     assert d2["model"] == "gemini-4-hydrogen"
     assert "escalated_from_model" not in d2
 
-    # Task 3: post-apply bugfix on billing.py (overlapping file + fix intent) -> escalates to DEFAULT_ESCALATION_MODEL (Carbon zero)!
+    # Task 3: post-apply bugfix on billing.py (overlapping file + fix intent) -> escalates to DEFAULT_ESCALATION_MODEL (Neon)!
     d3 = jm.delegate_start(
         "Fix regression in billing.py edge case",
         allowed_paths=["billing.py"],
@@ -376,7 +376,7 @@ def test_smart_escalation_preserves_flash_for_unrelated_second_task(
         project="p",
         wait=True,
     )
-    assert d3["model"] == "gemini-4-carbon-zero"
+    assert d3["model"] == "gemini-4-neon"
     assert d3.get("escalated_from_model") == "gemini-4-hydrogen"
 
     # Economy profile disables auto-escalation even on overlapping follow-up
@@ -908,8 +908,6 @@ def test_normalize_wire_model_name_strips_tier_suffixes_only_on_direct_endpoints
         "gemini-4-carbon-low",
         "gemini-4-carbon-medium",
         "gemini-4-carbon-high",
-        "carbon-g-zero",
-        "carbon-g",
     ):
         assert normalize_wire_model_name(alias, custom_gateway=False) == "gemini-4-carbon"
         assert normalize_wire_model_name(alias, custom_gateway=True) == alias

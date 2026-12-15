@@ -717,9 +717,9 @@ def test_stale_prior_session_receipt_does_not_escalate_turn1_and_multimodel_cost
 
         # Verify multi-model pricing:
         # Turns 1 & 2 ran on gemini-4-hydrogen (200k input @ $1.50/1M = $0.30, 20k output @ $7.50/1M = $0.15 -> $0.45)
-        # Turn 3 ran on gemini-4-carbon (100k input @ $2.00/1M = $0.20, 10k output @ $12.00/1M = $0.12 -> $0.32)
-        # Combined cost must be $0.77, NOT $0.96 (all-Carbon rate)!
-        assert abs(float(d3["cost"]["total_cost_usd"]) - 0.77) < 1e-6
+        # Turn 3 ran on gemini-4-carbon (100k input @ $4.00/1M = $0.40, 10k output @ $20.00/1M = $0.20 -> $0.60)
+        # Combined cost must be $1.05, NOT $1.80 (all-Carbon rate)!
+        assert abs(float(d3["cost"]["total_cost_usd"]) - 1.05) < 1e-6
     finally:
         jm.shutdown()
 
@@ -2022,7 +2022,7 @@ def test_explicit_max_tool_calls_75_honored_while_legacy_40_upgrades_and_cli_cfg
 
 
 # ---------------------------------------------------------------------------
-# Round 7 (Balanced v8 + Carbon-G High) Tests: [B7-1], [R7-1], [R7-2], Carbon-G
+# Round 7 (Balanced v8 + Carbon High) Tests: [B7-1], [R7-1], [R7-2], Carbon
 # ---------------------------------------------------------------------------
 
 
@@ -2335,7 +2335,7 @@ def test_carbon_g_high_pricing_thinking_level_and_escalation_upgrade_from_flash_
     assert resolve_thinking_level(None, model="gemini-4-carbon-low", read_only=False) == "LOW"
     assert resolve_thinking_level(None, model="gemini-4-carbon-high", read_only=False) == "LOW"
     assert resolve_thinking_level(None, model="gemini-4-carbon-medium", read_only=False) == "LOW"
-    assert resolve_thinking_level(None, model="bon-experiment-arm-226", read_only=False) == "LOW"
+    assert resolve_thinking_level(None, model="gemini-4-neon", read_only=False) == "LOW"
 
     monkeypatch.delenv("CC_AGY_FORCE_WORKER_THINKING_LEVEL", raising=False)
     assert resolve_thinking_level(None, model="gemini-4-hydrogen", read_only=False) == "LOW"
@@ -2349,8 +2349,8 @@ def test_carbon_g_high_pricing_thinking_level_and_escalation_upgrade_from_flash_
             {"prompt_token_count": 1_000_000, "cached_content_token_count": 500_000, "candidates_token_count": 100_000},
             single_request=False,
         )
-        # 500k uncached * $2/1M ($1.00) + 500k cached * $0.20/1M ($0.10) + 100k out * $12/1M ($1.20) = $2.30
-        assert abs(float(cost["total_cost_usd"]) - 2.30) < 1e-6
+        # 500k uncached * $4/1M ($2.00) + 500k cached * $0.20/1M ($0.10) + 100k out * $20/1M ($2.00) = $4.10
+        assert abs(float(cost["total_cost_usd"]) - 4.10) < 1e-6
 
     repo = tmp_path / "repo_carbon_esc"
     _init_repo(repo)
@@ -2403,7 +2403,7 @@ def test_carbon_g_high_pricing_thinking_level_and_escalation_upgrade_from_flash_
     finally:
         jm.shutdown()
 
-    # Also verify forced LOW thinking across both QA review and Carbon-G escalation:
+    # Also verify forced LOW thinking across both QA review and Carbon escalation:
     repo_low = tmp_path / "repo_carbon_low"
     _init_repo(repo_low)
     (repo_low / "app.py").write_text("VAL = 0\n", encoding="utf-8")
@@ -3070,7 +3070,7 @@ def test_v9_carbon_zero_thinking_budget_and_qa_retry_error_escalation(
         {"prompt_token_count": 1_000_000, "cached_content_token_count": 500_000, "candidates_token_count": 100_000},
         single_request=False,
     )
-    assert abs(float(cost["total_cost_usd"]) - 2.30) < 1e-6
+    assert abs(float(cost["total_cost_usd"]) - 4.10) < 1e-6
 
     monkeypatch.setenv("CC_AGY_STRICT_MODE", "true")
     monkeypatch.setenv("CC_AGY_AUTO_CONTINUE_DIRTY_WORKTREE", "1")

@@ -19,8 +19,8 @@ See [Authentication precedence](#authentication-precedence) for exact credential
 
 | Profile | How models are chosen | Best when |
 |:--|:--|:--|
-| **`balanced`** *(default)* | Starts on fast **`gemini-4-hydrogen`**. Steps up automatically to **`gemini-4-carbon-zero`** (Carbon, zero thinking) on the same git copy if a check fails or a retry is needed, then returns to Hydrogen on the next new task. Pass `prewalk=true` on difficult tasks for a `gemini-4-carbon` -> `gemini-4-hydrogen` intra-worker handoff. Quota errors (`429` / `503`) stop automatic retries and hand control back to your lead agent. | Everyday engineering where you want Hydrogen speed with Carbon backup on hard bugs. |
-| **`economy`** | Keeps all worker and `ask_gemini` calls on **`gemini-4-hydrogen`** and turns off automatic step-up to Carbon Zero-Think. | Tight budgets, boilerplate generation, docs, and well-scoped tasks. |
+| **`balanced`** *(default)* | Starts on fast **`gemini-4-hydrogen`**. Steps up automatically to **`gemini-4-neon`** on the same git copy if a check fails or a retry is needed, then returns to Hydrogen on the next new task. Pass `prewalk=true` on difficult tasks for a `gemini-4-carbon` -> `gemini-4-hydrogen` intra-worker handoff. Quota errors (`429` / `503`) stop automatic retries and hand control back to your lead agent. | Everyday engineering where you want Hydrogen speed with Neon backup on hard bugs. |
+| **`economy`** | Keeps all worker and `ask_gemini` calls on **`gemini-4-hydrogen`** and turns off automatic step-up to Neon. | Tight budgets, boilerplate generation, docs, and well-scoped tasks. |
 | **`quality`** | Starts all worker and `ask_gemini` calls directly on **`gemini-4-carbon`** with deeper reasoning from turn one. | Complex multi-file architecture bugs, subtle concurrency fixes, or tricky math/logic changes. |
 
 ## You stay in full control
@@ -102,7 +102,7 @@ Google's Cloud Code server guardrail permits Gemini Enterprise business OAuth se
 ### Retry, thinking-level, and override mechanics
 
 Profile goals (`balanced`, `economy`, `quality`) are summarized in [Options](configuration.md). Additional runtime mechanics:
-- **Default reasoning depth**: Mutating worker turns use `LOW` thinking on `gemini-4-hydrogen`, zero thinking on escalated `gemini-4-carbon-zero` turns in `balanced`, `MEDIUM` on `gemini-4-carbon` in `quality`, and `HIGH` on read-only worker turns (override via `thinking_level` or `CC_AGY_DELEGATE_THINKING_LEVEL`).
+- **Default reasoning depth**: Mutating worker turns use `MEDIUM` thinking under the `quality` profile and `LOW` under `balanced` and `economy` (explicit `-medium`/`-high`/`-zero` suffixes select that depth), and `HIGH` on read-only worker turns (override via `thinking_level` or `CC_AGY_DELEGATE_THINKING_LEVEL`).
 - **Quota short-circuit**: Worker `429` or `503` quota errors set `escalation.escalate_to_lead=true` (`reason="quota_or_rate_limit"`) immediately without burning retry turns unless `force_retry=true` is passed.
 - **Per-call overrides**: Pass `model="gemini-4-hydrogen"` or `model="gemini-4-carbon"` per call, or set `CC_AGY_DEFAULT_DELEGATE_MODEL` / `CC_AGY_DEFAULT_ASK_MODEL`.
 
@@ -163,7 +163,7 @@ Strict mode means `--strict`, `CC_AGY_STRICT_MODE=true`, or `userConfig.strict_d
 | `CC_AGY_QA_REVIEW_MODEL` | unset | Runs a blocker-only spec-vs-diff QA check with this model before auto-apply (also `qa_review_model` per call). |
 | `CC_AGY_TOOL_PROFILE` | `core` in strict mode, `full` otherwise | `core` exposes only the 9 core delegation and diagnostic tools, cutting the MCP tool schema from about 7,200 tokens to under 1,250 tokens. |
 | `CC_AGY_LEAD_READ_LIMIT` (alias `CC_AGY_MAX_LEAD_READS`) | `2` (strict mode) | Caps direct Lead file/search reads before delegation (up to 6 review reads are added when a worker finishes without auto-apply; `0` allows none, `off` or `<0` removes the cap). |
-| `CC_AGY_FLASH_MAX_TOOL_CALLS` | `100` in economy, `55` otherwise | Per-turn tool-call cap for Flash workers (`55` in `balanced`, `100` in `economy`, matching Pro/Argon's `CC_AGY_MAX_TOOL_CALLS=100`). |
+| `CC_AGY_FLASH_MAX_TOOL_CALLS` | `100` in economy, `55` otherwise | Per-turn tool-call cap for fast/workhorse workers (`55` in `balanced`, `100` in `economy`, matching Carbon/Neon/Pro's `CC_AGY_MAX_TOOL_CALLS=100`). |
 | `CC_AGY_SAME_MODEL_RETRIES` | `1` in economy, `0` otherwise | Automatic same-model fix turns in bounded Lead sessions when a voluntary `status="ok"` turn edited files under 60% of its tool budget and failed checks. |
 | `--list-settings` | off | Prints the 6-category public `CC_AGY_*` settings catalog (`--json` outputs machine-readable JSON). Internal `CC_AGY_USERCFG_*` variables are `.mcp.json` passthroughs managed automatically by `server.install`. |
 

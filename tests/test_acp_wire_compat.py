@@ -1,9 +1,9 @@
 """Wire-compatibility tests for `agy acp --stdio` against agy's own ACP server behaviour.
 
-Each case mirrors code in google3/third_party/jetski/cli/acp/:
-- messages/usage.go: PromptResult usage is camelCase (cachedReadTokens, thoughtTokens, ...).
-- server/session_handlers.go: session/load replays stored steps as session/update before replying.
-- server/updates.go + server/prompt.go: a fatal step error is sent as "\\n⚠ <msg>\\n" and the
+Each case covers observed `agy acp --stdio` protocol behaviour:
+- PromptResult usage uses camelCase (`cachedReadTokens`, `thoughtTokens`, ...).
+- `session/load` replays stored steps as `session/update` before replying.
+- A fatal step error is sent as `\n⚠ <msg>\n` and the
   turn still ends with stopReason "end_turn".
 """
 

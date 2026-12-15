@@ -146,7 +146,7 @@ def test_resolve_gateway_wire_auto_detection_and_explicit_overrides() -> None:
         == "vertex"
     )
 
-    # Auto-detects "vertex" for LiteLLM `/vertex_ai`, root URLs, and Cloud Code PA
+    # Auto-detects "vertex" for LiteLLM `/vertex_ai` and root Vertex-wire URLs
     assert resolve_gateway_wire(base_url="https://litellm.example.com/vertex_ai", env={}) == "vertex"
     assert resolve_gateway_wire(base_url="https://litellm.example.com/vertex_ai/v1", env={}) == "vertex"
     assert resolve_gateway_wire(base_url="https://ai-gateway.example.com", env={}) == "vertex"

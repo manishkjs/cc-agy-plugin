@@ -7,7 +7,7 @@ compatibility: opencode
 
 # Gemini & Antigravity Delegation (`cc-agy-plugin`)
 
-Use the `agy` MCP server tools in OpenCode (exposed as `agy_<tool>`, such as `agy_delegate_start`, `agy_delegate_file_batch`, `agy_ask_gemini`, and `agy_doctor`) to run implementation and test loops on Gemini (`gemini-4-hydrogen` with automatic step-up to `gemini-4-carbon-zero` under `balanced`, or `gemini-4-carbon` under `quality`) inside an isolated git copy of the repository.
+Use the `agy` MCP server tools in OpenCode (exposed as `agy_<tool>`, such as `agy_delegate_start`, `agy_delegate_file_batch`, `agy_ask_gemini`, and `agy_doctor`) to run implementation and test loops on Gemini (`gemini-4-hydrogen` with automatic step-up to `gemini-4-neon` under `balanced`, or `gemini-4-carbon` under `quality`) inside an isolated git copy of the repository.
 
 If the `agy` MCP tools are not registered yet, ask the user to run `python3 -m server.install --host opencode` once from the plugin checkout (add `--auth gemini-enterprise` to install the standalone `agy` CLI and use an included Gemini Enterprise seat via Google sign-in).
 

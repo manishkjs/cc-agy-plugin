@@ -159,6 +159,10 @@ _READONLY_CONFIG_FILES = (
     "instructions.md",
 )
 
+_SHARED_MULTICALL_BINARIES = frozenset(
+    {"git", "busybox", "toybox", "coreutils", "env", "sh", "bash", "dash", "zsh", "ash", "python", "python3"}
+)
+
 # Remote transport binaries masked inside Linux `bwrap` so even `env -u GIT_CONFIG_COUNT`
 # cannot push over HTTP(S), FTP, or SSH.
 _MASKED_EXEC_PATHS = (
@@ -680,10 +684,26 @@ def build_bwrap_prefix(
         if path.exists():
             args += ["--ro-bind", str(path), str(path)]
 
+    masked_execs_seen: set[str] = set()
     for exec_str in _MASKED_EXEC_PATHS:
         exec_path = Path(exec_str)
-        if exec_path.is_file() and not exec_path.is_symlink():
-            args += ["--dev-bind", "/dev/null", str(exec_path)]
+        if not exec_path.exists():
+            continue
+        if exec_path.is_symlink():
+            try:
+                target = exec_path.resolve(strict=True)
+            except OSError:
+                continue
+            if target.name in _SHARED_MULTICALL_BINARIES or target.name.startswith("python3."):
+                continue
+        else:
+            target = exec_path
+        if not target.is_file():
+            continue
+        key = str(target)
+        if key not in masked_execs_seen:
+            masked_execs_seen.add(key)
+            args += ["--dev-bind", "/dev/null", key]
 
     # `agy` writes logs, crash reports, and conversation state in `config_dir`, while its
     # persistent settings, MCP configs, plugins, and binaries are re-bound read-only on top.

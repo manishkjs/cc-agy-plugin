@@ -251,7 +251,7 @@ def resolve_enterprise_license_for_token(
 ) -> dict[str, Any]:
     """Resolve `user_tier`, `tier_display_name`, `project_id`, and `region` for a GCP OAuth token.
 
-    Follows `Manager.resolveEnterpriseLicense` in agy (`acpauth/manager.go`): ask
+    Matches `agy`'s enterprise license lookup: ask
     `businessaicode.googleapis.com/v1beta:fetchLicenses`, take the license for the project the
     user chose, otherwise the account's license. Differences, on purpose:
     - `selfAssignLicense` is tried only for a project the user set explicitly, never for a
@@ -451,7 +451,7 @@ def finalize_enterprise_onboarding(
 
     When `AGY_CLI_CDE_AUTH_ACTION=login` runs on a headless host without an OS keyring, it writes
     `~/.gemini/jetski-standalone-oauth-token` with empty `user_tier` and `project_id`, whereas
-    `agy` CLI (`keyringAuth.TryAuth` in `keyring.go`) reads `<config_dir>/antigravity-oauth-token`
+    `agy` CLI reads `<config_dir>/antigravity-oauth-token`
     and requires at least one of `user_tier` or `project_id` to be non-empty for `auth_method="gcp"`.
     """
     standalone_token_file = home_dir / ".gemini" / "jetski-standalone-oauth-token"
@@ -753,7 +753,7 @@ def try_acp_business_browser_login(
                     "jsonrpc": "2.0",
                     "id": 1,
                     "method": "initialize",
-                    "params": {"protocolVersion": 1, "clientInfo": {"name": "cc-agy-plugin", "version": "0.4.3"}},
+                    "params": {"protocolVersion": 1, "clientInfo": {"name": "cc-agy-plugin", "version": "0.4.4"}},
                 }
             )
             + "\n"

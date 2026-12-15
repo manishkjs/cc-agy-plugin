@@ -60,7 +60,7 @@ def _extract_acp_turn_error(
         and final_text
     ):
         stripped = final_text.strip()
-        # agy formats every fatal step error as "\n⚠ <message>\n" (cli/acp/server/updates.go),
+        # agy formats every fatal step error as "\n⚠ <message>\n",
         # with or without an upstream "(code NNN):" status.
         if stripped.startswith("⚠") or _ACP_UPSTREAM_API_ERROR_RE.search(final_text):
             return stripped
@@ -166,6 +166,8 @@ class WarmAcpSession:
     current_model_id: str = ""
     current_mode_id: str = ""
     closed: bool = False
+    stdout_closed: threading.Event = field(default_factory=threading.Event)
+    stdout_oversized: threading.Event = field(default_factory=threading.Event)
     _rpc_seq: int = 10
 
     def next_rpc_id(self) -> int:
@@ -174,7 +176,7 @@ class WarmAcpSession:
             return self._rpc_seq
 
     def is_alive(self) -> bool:
-        return not self.closed and self.proc.poll() is None
+        return not self.closed and not self.stdout_closed.is_set() and self.proc.poll() is None
 
     def send_rpc(self, payload: Mapping[str, Any]) -> None:
         if self.closed or self.proc.stdin is None:
@@ -196,12 +198,15 @@ class AcpSessionPool:
         self._sessions: dict[str, WarmAcpSession] = {}
 
     def get(self, job_id: str) -> WarmAcpSession | None:
+        dead: WarmAcpSession | None = None
         with self._lock:
             sess = self._sessions.get(job_id)
             if sess is not None and not sess.is_alive():
-                self._sessions.pop(job_id, None)
-                return None
-            return sess
+                dead = self._sessions.pop(job_id, None)
+                sess = None
+        if dead is not None:
+            _terminate_warm_session(dead)
+        return sess
 
     def put(self, session: WarmAcpSession) -> None:
         old: WarmAcpSession | None = None
@@ -295,6 +300,8 @@ def _spawn_acp_session_process(
     host_workspace_root: str | Path | None,
 ) -> WarmAcpSession:
     from server.agy_cli import (
+        _STDERR_MAX_CAPTURE_BYTES,
+        _STDOUT_JSON_MAX_CAPTURE_BYTES,
         _custom_config_dir_args,
         _snapshot_pipe_inodes,
         _start_pipe_chunk_drainer,
@@ -333,20 +340,32 @@ def _spawn_acp_session_process(
     )
     pipe_inodes = _snapshot_pipe_inodes(proc)
     stderr_chunks: list[bytes] = []
-    _start_pipe_chunk_drainer(proc.stderr, stderr_chunks)
+    _start_pipe_chunk_drainer(
+        proc.stderr, stderr_chunks, max_bytes=_STDERR_MAX_CAPTURE_BYTES, keep_tail=True
+    )
     line_q: queue.Queue[bytes | None] = queue.Queue()
+    stdout_closed = threading.Event()
+    stdout_oversized = threading.Event()
 
     def _drain_stdout() -> None:
         assert proc.stdout is not None
         try:
             while True:
-                ln = proc.stdout.readline()
+                ln = proc.stdout.readline(_STDOUT_JSON_MAX_CAPTURE_BYTES)
                 if not ln:
+                    break
+                if len(ln) >= _STDOUT_JSON_MAX_CAPTURE_BYTES and not ln.endswith(b"\n"):
+                    stdout_oversized.set()
+                    while True:
+                        extra = proc.stdout.readline(65536)
+                        if not extra or extra.endswith(b"\n"):
+                            break
                     break
                 line_q.put(ln)
         except (OSError, ValueError):
             pass
         finally:
+            stdout_closed.set()
             line_q.put(None)
 
     t_out = threading.Thread(target=_drain_stdout, daemon=True)
@@ -361,6 +380,8 @@ def _spawn_acp_session_process(
         pipe_inodes=pipe_inodes,
         line_q=line_q,
         stderr_chunks=stderr_chunks,
+        stdout_closed=stdout_closed,
+        stdout_oversized=stdout_oversized,
     )
 
 
@@ -372,6 +393,7 @@ def probe_agy_acp_capabilities(
 ) -> dict[str, Any]:
     """Perform a lightweight local `agy acp --stdio` `initialize` handshake (0 tokens, 0 network calls)."""
     from server.agy_cli import (
+        _STDOUT_JSON_MAX_CAPTURE_BYTES,
         _close_proc_pipes_safely,
         _custom_config_dir_args,
         _snapshot_pipe_inodes,
@@ -407,8 +429,14 @@ def probe_agy_acp_capabilities(
         assert proc.stdout is not None
         try:
             while True:
-                ln = proc.stdout.readline()
+                ln = proc.stdout.readline(_STDOUT_JSON_MAX_CAPTURE_BYTES)
                 if not ln:
+                    break
+                if len(ln) >= _STDOUT_JSON_MAX_CAPTURE_BYTES and not ln.endswith(b"\n"):
+                    while True:
+                        extra = proc.stdout.readline(65536)
+                        if not extra or extra.endswith(b"\n"):
+                            break
                     break
                 line_q.put(ln)
         except (OSError, ValueError):
@@ -426,7 +454,7 @@ def probe_agy_acp_capabilities(
         "params": {
             "protocolVersion": ACP_PROTOCOL_VERSION,
             "clientCapabilities": {},
-            "clientInfo": {"name": "cc-agy-plugin", "version": "0.4.3"},
+            "clientInfo": {"name": "cc-agy-plugin", "version": "0.4.4"},
         },
     }
     try:
@@ -659,8 +687,19 @@ def run_agy_acp_turn(
             try:
                 raw_ln = warm_sess.line_q.get(timeout=wait_slice)
             except queue.Empty:
-                continue
+                if not warm_sess.stdout_closed.is_set():
+                    continue
+                raw_ln = None
             if raw_ln is None:
+                # Re-queue None so subsequent _await_response calls (e.g. after a caught setup
+                # RuntimeError) fail immediately instead of waiting for timeout_seconds.
+                warm_sess.line_q.put(None)
+                if warm_sess.stdout_oversized.is_set():
+                    from server.agy_cli import _STDOUT_JSON_MAX_CAPTURE_BYTES
+
+                    raise RuntimeError(
+                        f"ACP server stdout line exceeded the {_STDOUT_JSON_MAX_CAPTURE_BYTES}-byte safety limit."
+                    )
                 err_tail = b"".join(warm_sess.stderr_chunks).decode("utf-8", errors="replace").strip()[-500:]
                 raise RuntimeError(f"ACP server exited unexpectedly: {err_tail or 'EOF'}")
             s_ln = raw_ln.decode("utf-8", errors="replace").strip()
@@ -867,7 +906,7 @@ def run_agy_acp_turn(
                         "params": {
                             "protocolVersion": ACP_PROTOCOL_VERSION,
                             "clientCapabilities": {},
-                            "clientInfo": {"name": "cc-agy-plugin", "version": "0.4.3"},
+                            "clientInfo": {"name": "cc-agy-plugin", "version": "0.4.4"},
                         },
                     }
                 )
@@ -1076,7 +1115,7 @@ def run_agy_acp_turn(
                 register_cancel(None)
             except Exception:
                 pass
-        if destroy_process_on_exit:
+        if destroy_process_on_exit or not warm_sess.is_alive():
             if pool_key:
                 _WARM_ACP_POOL.close_job(pool_key)
             else:

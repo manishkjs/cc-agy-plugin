@@ -1191,7 +1191,7 @@ class MCPServer:
         """Bind a `threading.Event` and `on_job_allocated` cancel hook to `request_id`."""
         report, stop_beat = self._progress_reporter(progress_token, heartbeat_seconds=heartbeat_seconds)
         stop = threading.Event()
-        if request_id is not None:
+        if _is_valid_req_id(request_id):
             with self._cancel_lock:
                 self._active_stops[request_id] = stop
                 self._active_cancels.setdefault(request_id, [])
@@ -1200,7 +1200,7 @@ class MCPServer:
             if not callable(fn):
                 return
             fire_now = False
-            if request_id is not None:
+            if _is_valid_req_id(request_id):
                 with self._cancel_lock:
                     if stop.is_set():
                         fire_now = True
@@ -1216,7 +1216,7 @@ class MCPServer:
 
         def _cleanup() -> None:
             stop_beat()
-            if request_id is not None:
+            if _is_valid_req_id(request_id):
                 with self._cancel_lock:
                     self._active_stops.pop(request_id, None)
                     self._active_cancels.pop(request_id, None)
@@ -1287,6 +1287,15 @@ class MCPServer:
 
         method = message.get("method")
         msg_id = message.get("id")
+        if "id" in message and msg_id is not None and not _is_valid_req_id(msg_id):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid Request: 'id' must be a string, integer, or null",
+                },
+            }
         has_id = "id" in message and msg_id is not None
 
         if not isinstance(method, str) or not method.strip():
@@ -1317,6 +1326,8 @@ class MCPServer:
         if not has_id:
             if method == "notifications/cancelled":
                 req_target = params.get("requestId")
+                if not _is_valid_req_id(req_target):
+                    return None
                 with self._cancel_lock:
                     stop = self._active_stops.get(req_target)
                     cancel_fns = list(self._active_cancels.get(req_target) or ())
@@ -1347,7 +1358,7 @@ class MCPServer:
                     },
                     "serverInfo": {
                         "name": "cc-agy-plugin-vertex",
-                        "version": "0.4.3",
+                        "version": "0.4.4",
                     },
                 }
                 host_instructions = server_instructions_for_host()
@@ -1469,6 +1480,13 @@ class MCPServer:
                 },
             }
         except (Exception, asyncio.CancelledError) as exc:
+            err_text = f"{type(exc).__name__}: {exc}"
+            if method != "tools/call":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id if _is_valid_req_id(msg_id) else None,
+                    "error": {"code": -32603, "message": err_text},
+                }
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
@@ -1479,7 +1497,7 @@ class MCPServer:
                             "text": json.dumps(
                                 {
                                     "status": "error",
-                                    "error": f"{type(exc).__name__}: {exc}",
+                                    "error": err_text,
                                 },
                                 indent=2,
                             ),
@@ -2240,6 +2258,7 @@ def serve_stdio(
     in_flight_futures: list[Future[None]] = []
     req_futures: dict[Any, Future[None]] = {}
     req_futures_lock = threading.Lock()
+    batch_states: dict[Future[Any], dict[str, Any]] = {}
     last_framing = {"content_length": False}
 
     def _notify(message: dict[str, Any]) -> None:
@@ -2248,36 +2267,95 @@ def serve_stdio(
 
     active_server.notify = _notify
 
-    def _process_and_write(msg_obj: Any, framed: bool) -> None:
-        last_framing["content_length"] = framed
-        req_id = msg_obj.get("id") if isinstance(msg_obj, dict) else None
+    def _process_and_write(
+        msg_obj: Any,
+        framed: bool,
+        tracked_ids: tuple[str | int, ...] = (),
+        fut_ref: list[Future[Any]] | None = None,
+    ) -> None:
+        raw_req_id = msg_obj.get("id") if isinstance(msg_obj, dict) else None
+        req_id = raw_req_id if _is_valid_req_id(raw_req_id) else None
+        is_tool_call = isinstance(msg_obj, dict) and msg_obj.get("method") == "tools/call"
         try:
-            resp = active_server.handle_Message(msg_obj)
+            if isinstance(msg_obj, list):
+                if not msg_obj:
+                    resp = active_server.handle_Message(msg_obj)
+                else:
+                    batch_resps: list[Any] = []
+                    for item in msg_obj:
+                        if tracked_ids and isinstance(item, dict) and _is_valid_req_id(item.get("id")):
+                            with req_futures_lock:
+                                my_fut = fut_ref[0] if fut_ref else None
+                                bstate = batch_states.get(my_fut) if my_fut is not None else None
+                                is_cancelled = bstate is not None and item["id"] in bstate["cancelled"]
+                            if is_cancelled:
+                                continue
+                        if isinstance(item, list):
+                            batch_resps.append(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": None,
+                                    "error": {"code": -32600, "message": "Invalid Request: expected JSON object, got list"},
+                                }
+                            )
+                            continue
+                        try:
+                            item_resp = active_server.handle_Message(item)
+                        except (Exception, asyncio.CancelledError) as exc:
+                            err_text = f"{type(exc).__name__}: {exc}"
+                            if isinstance(item, dict) and _is_valid_req_id(item.get("id")):
+                                item_resp = {
+                                    "jsonrpc": "2.0",
+                                    "id": item["id"],
+                                    "error": {"code": -32603, "message": err_text},
+                                }
+                            else:
+                                item_resp = None
+                        if item_resp is not None:
+                            batch_resps.append(item_resp)
+                    resp = batch_resps or None
+            else:
+                resp = active_server.handle_Message(msg_obj)
         except (Exception, asyncio.CancelledError) as exc:
-            resp = (
-                {
+            err_text = f"{type(exc).__name__}: {exc}"
+            if isinstance(msg_obj, list):
+                batch_errs = [
+                    {"jsonrpc": "2.0", "id": it["id"], "error": {"code": -32603, "message": err_text}}
+                    for it in msg_obj
+                    if isinstance(it, dict) and _is_valid_req_id(it.get("id"))
+                ]
+                resp = batch_errs or None
+            elif req_id is None:
+                resp = None
+            elif is_tool_call:
+                resp = {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
                         "content": [
                             {
                                 "type": "text",
-                                "text": json.dumps(
-                                    {"status": "error", "error": f"{type(exc).__name__}: {exc}"},
-                                    indent=2,
-                                ),
+                                "text": json.dumps({"status": "error", "error": err_text}, indent=2),
                             }
                         ],
                         "isError": True,
                     },
                 }
-                if req_id is not None
-                else None
-            )
+            else:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32603, "message": err_text},
+                }
         finally:
-            if req_id is not None:
+            if tracked_ids:
                 with req_futures_lock:
-                    req_futures.pop(req_id, None)
+                    my_fut = fut_ref[0] if fut_ref else None
+                    if my_fut is not None:
+                        batch_states.pop(my_fut, None)
+                        for rid in tracked_ids:
+                            if req_futures.get(rid) is my_fut:
+                                req_futures.pop(rid, None)
         if resp is not None:
             with write_lock:
                 _write_response(writer, resp, framed)
@@ -2289,8 +2367,20 @@ def serve_stdio(
     pools = (control_pool, wait_pool, rpc_pool)
     try:
         while True:
-            first_line = reader.readline()
+            first_line = reader.readline(_MAX_CONTENT_LENGTH_BYTES + 1)
             if not first_line:
+                break
+            if len(first_line) > _MAX_CONTENT_LENGTH_BYTES and not first_line.endswith(b"\n"):
+                err_resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {
+                        "code": -32700,
+                        "message": f"Message line exceeds maximum allowed {_MAX_CONTENT_LENGTH_BYTES} bytes",
+                    },
+                }
+                with write_lock:
+                    _write_response(writer, err_resp, last_framing["content_length"])
                 break
 
             stripped = first_line.strip()
@@ -2298,28 +2388,53 @@ def serve_stdio(
                 continue
 
             use_content_length = False
-            if stripped.lower().startswith(b"content-length:"):
+            if stripped.lower().startswith((b"content-length:", b"content-type:")):
                 use_content_length = True
-                # Always consume remaining headers until blank line
-                while True:
-                    hdr = reader.readline()
-                    if not hdr or hdr.strip() == b"":
+                header_lines = [stripped]
+                hit_eof_in_headers = False
+                header_too_long = len(first_line) > _MAX_HEADER_LINE_BYTES
+                # Always consume all headers until the blank separator line regardless of order.
+                while not header_too_long:
+                    hdr = reader.readline(_MAX_HEADER_LINE_BYTES + 1)
+                    if not hdr:
+                        hit_eof_in_headers = True
                         break
-                try:
-                    length = int(stripped.split(b":", 1)[1].strip())
-                    if length < 0:
-                        raise ValueError("Negative Content-Length")
-                except ValueError as exc:
+                    if len(hdr) > _MAX_HEADER_LINE_BYTES and not hdr.endswith(b"\n"):
+                        header_too_long = True
+                        break
+                    hdr_stripped = hdr.strip()
+                    if not hdr_stripped:
+                        break
+                    header_lines.append(hdr_stripped)
+                if header_too_long:
                     err_resp = {
                         "jsonrpc": "2.0",
                         "id": None,
-                        "error": {"code": -32700, "message": f"Invalid Content-Length header: {exc}"},
+                        "error": {
+                            "code": -32700,
+                            "message": f"Header line exceeds maximum allowed {_MAX_HEADER_LINE_BYTES} bytes",
+                        },
                     }
                     with write_lock:
                         _write_response(writer, err_resp, use_content_length)
+                    break
+                length, header_err, fatal_header = _parse_content_length_headers(header_lines)
+                if header_err is not None:
+                    err_resp = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": header_err},
+                    }
+                    with write_lock:
+                        _write_response(writer, err_resp, use_content_length)
+                    if fatal_header or hit_eof_in_headers:
+                        break
                     continue
-                body = reader.read(length) if length > 0 else b""
-                if length > 0 and not body:
+                if hit_eof_in_headers:
+                    break
+                assert length is not None
+                body = _read_exact(reader, length) if length > 0 else b""
+                if len(body) < length:
                     break
                 try:
                     raw_msg = body.decode("utf-8")
@@ -2379,6 +2494,9 @@ def serve_stdio(
                         _write_response(writer, err_resp, use_content_length)
                     continue
 
+            with write_lock:
+                last_framing["content_length"] = use_content_length
+
             # Route fast control/status calls to control_pool, long result waits to wait_pool, and
             # heavy worker/batch calls to rpc_pool so cancellation and status never starve behind 8 workers.
             for msg in parsed_messages:
@@ -2393,20 +2511,31 @@ def serve_stdio(
                 if isinstance(msg, dict) and msg.get("method") == "notifications/cancelled":
                     params_c = msg.get("params")
                     target_req_id = params_c.get("requestId") if isinstance(params_c, dict) else None
-                    if target_req_id is not None:
+                    if _is_valid_req_id(target_req_id):
                         with req_futures_lock:
                             queued_fut = req_futures.pop(target_req_id, None)
-                        if queued_fut is not None:
-                            queued_fut.cancel()
+                            if queued_fut is not None:
+                                bstate = batch_states.get(queued_fut)
+                                if bstate is None:
+                                    queued_fut.cancel()
+                                else:
+                                    bstate["cancelled"].add(target_req_id)
+                                    bstate["remaining"].discard(target_req_id)
+                                    if not bstate["remaining"] and not bstate["has_untracked"]:
+                                        if queued_fut.cancel():
+                                            batch_states.pop(queued_fut, None)
                     _process_and_write(msg, use_content_length)
                 elif isinstance(msg, dict) and msg.get("method") == "tools/call":
                     lane = _select_tool_lane(msg)
                     pool = control_pool if lane == "control" else (wait_pool if lane == "wait" else rpc_pool)
-                    fut = pool.submit(_process_and_write, msg, use_content_length)
-                    req_id = msg.get("id")
-                    if req_id is not None:
-                        with req_futures_lock:
-                            req_futures[req_id] = fut
+                    raw_id = msg.get("id")
+                    tracked: tuple[str | int, ...] = (raw_id,) if _is_valid_req_id(raw_id) else ()
+                    fut_ref: list[Future[Any]] = []
+                    with req_futures_lock:
+                        fut = pool.submit(_process_and_write, msg, use_content_length, tracked, fut_ref)
+                        fut_ref.append(fut)
+                        for rid in tracked:
+                            req_futures[rid] = fut
                     # Keep only unfinished calls: a long session would otherwise hold every finished
                     # future (and its result) until shutdown.
                     in_flight_futures[:] = [f for f in in_flight_futures if not f.done()]
@@ -2420,7 +2549,27 @@ def serve_stdio(
                         if isinstance(it, dict) and it.get("method") == "tools/call"
                     }
                     pool = rpc_pool if "worker" in lanes else (wait_pool if "wait" in lanes else control_pool)
-                    fut = pool.submit(_process_and_write, msg, use_content_length)
+                    tracked = tuple(
+                        it["id"]
+                        for it in msg
+                        if isinstance(it, dict) and "id" in it and _is_valid_req_id(it["id"])
+                    )
+                    has_untracked = any(
+                        not (isinstance(it, dict) and "id" in it and _is_valid_req_id(it["id"]))
+                        for it in msg
+                    )
+                    fut_ref = []
+                    with req_futures_lock:
+                        fut = pool.submit(_process_and_write, msg, use_content_length, tracked, fut_ref)
+                        fut_ref.append(fut)
+                        if tracked:
+                            batch_states[fut] = {
+                                "remaining": set(tracked),
+                                "cancelled": set(),
+                                "has_untracked": has_untracked,
+                            }
+                            for rid in tracked:
+                                req_futures[rid] = fut
                     in_flight_futures[:] = [f for f in in_flight_futures if not f.done()]
                     in_flight_futures.append(fut)
                 else:
@@ -2431,22 +2580,20 @@ def serve_stdio(
             # response when no worker job is running yet, while immediately interrupting active workers.
             has_running_worker = False
             try:
-                with active_server.job_manager._lock:
-                    has_running_worker = any(not f.done() for f in active_server.job_manager._futures.values())
+                has_running_worker = bool(active_server.job_manager.has_running_workers())
             except Exception:
                 has_running_worker = False
             if not has_running_worker and in_flight_futures:
-                drain_deadline = __import__("time").monotonic() + 0.35
+                drain_deadline = time.monotonic() + 0.35
                 for fut in list(in_flight_futures):
                     if fut.done():
                         continue
                     try:
-                        with active_server.job_manager._lock:
-                            if any(not f.done() for f in active_server.job_manager._futures.values()):
-                                break
+                        if active_server.job_manager.has_running_workers():
+                            break
                     except Exception:
                         break
-                    rem_drain = drain_deadline - __import__("time").monotonic()
+                    rem_drain = drain_deadline - time.monotonic()
                     if rem_drain <= 0:
                         break
                     try:
@@ -2480,15 +2627,75 @@ def serve_stdio(
                 p.shutdown(wait=False, cancel_futures=True)
 
 
+_MAX_CONTENT_LENGTH_BYTES = 64 * 1024 * 1024
+_MAX_HEADER_LINE_BYTES = 64 * 1024
+_ASCII_DIGITS_RE = re.compile(rb"^[0-9]+$")
+
+
+def _is_valid_req_id(req_id: Any) -> bool:
+    """Return True when `req_id` is a hashable JSON-RPC string or integer ID (excluding `bool`)."""
+    return isinstance(req_id, (str, int)) and not isinstance(req_id, bool)
+
+
+def _parse_content_length_headers(header_lines: list[bytes]) -> tuple[int | None, str | None, bool]:
+    """Extract and validate `Content-Length` from framed stdio header lines in any order.
+
+    Returns `(length, error_message, fatal)`. Once framed headers begin, any header error is
+    fatal because the remaining byte stream can no longer be framed unambiguously.
+    """
+    length: int | None = None
+    for line in header_lines:
+        if b":" not in line:
+            return None, f"Malformed header line: {line!r}", True
+        name, value = line.split(b":", 1)
+        if name.strip().lower() != b"content-length":
+            continue
+        raw_val = value.strip()
+        if not _ASCII_DIGITS_RE.match(raw_val):
+            return None, f"Invalid Content-Length header: {raw_val!r}", True
+        trimmed = raw_val.lstrip(b"0") or b"0"
+        if len(trimmed) > 20:
+            return None, f"Content-Length exceeds maximum allowed {_MAX_CONTENT_LENGTH_BYTES} bytes", True
+        try:
+            parsed = int(trimmed)
+        except ValueError as exc:
+            return None, f"Invalid Content-Length header: {exc}", True
+        if parsed > _MAX_CONTENT_LENGTH_BYTES:
+            return None, f"Content-Length {parsed} exceeds maximum allowed {_MAX_CONTENT_LENGTH_BYTES} bytes", True
+        if length is not None and length != parsed:
+            return None, "Conflicting Content-Length headers", True
+        length = parsed
+    if length is None:
+        return None, "Missing Content-Length header", True
+    return length, None, False
+
+
+def _read_exact(reader: BinaryIO, length: int) -> bytes:
+    """Read up to `length` bytes from `reader`, looping across short reads until EOF."""
+    chunks: list[bytes] = []
+    remaining = length
+    while remaining > 0:
+        chunk = reader.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
 def _write_response(
     writer: BinaryIO,
     response: dict[str, Any] | list[dict[str, Any]],
     use_content_length: bool,
 ) -> None:
     encoded = json.dumps(response, separators=(",", ":")).encode("utf-8")
-    if use_content_length:
-        header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
-        writer.write(header + encoded)
-    else:
-        writer.write(encoded + b"\n")
-    writer.flush()
+    payload = (
+        f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii") + encoded
+        if use_content_length
+        else encoded + b"\n"
+    )
+    try:
+        writer.write(payload)
+        writer.flush()
+    except (BrokenPipeError, OSError):
+        return

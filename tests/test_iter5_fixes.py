@@ -329,9 +329,9 @@ def test_fix3_unitemized_flash_tokens_on_timeout_escalation_are_priced_at_flash_
         assert res["model"] == "gemini-4-carbon"
         # Expected:
         # Hydrogen: 200k input @ $1.50/1M ($0.30) + 10k output @ $7.50/1M ($0.075) = $0.375
-        # Carbon: 100k input @ $2.00/1M ($0.20) + 10k output @ $12.00/1M ($0.12) = $0.32
-        # Total = $0.695 (NOT higher if the 100k unitemized Hydrogen remainder were priced at Carbon!)
-        assert abs(float(res["cost"]["total_cost_usd"]) - 0.695) < 1e-6
+        # Carbon: 100k input @ $4.00/1M ($0.40) + 10k output @ $20.00/1M ($0.20) = $0.60
+        # Total = $0.975 (NOT higher if the 100k unitemized Hydrogen remainder were priced at Carbon!)
+        assert abs(float(res["cost"]["total_cost_usd"]) - 0.975) < 1e-6
     finally:
         jm.shutdown()
 

@@ -42,29 +42,55 @@ for rel in \
   scripts/bootstrap-gateway.ps1 \
   scripts/sync_docs.py \
   server/acceptance_runner.py \
+  server/agy_acp.py \
   server/agy_cli.py \
+  server/agy_login.py \
+  server/agy_runner.py \
   server/agy_state.py \
+  server/assist_tools.py \
   server/ast_regression_guards.py \
+  server/batch_journal.py \
+  server/batch_plan.py \
+  server/batch_runner.py \
   server/bifrost_policy.py \
+  server/doctor.py \
   server/env_flags.py \
+  server/file_lock.py \
   server/gateway.py \
+  server/genai_ask.py \
   server/genai_client.py \
   server/guard_bash.py \
   server/guard_prompt_lint.py \
   server/guard_session_state.py \
+  server/harness_validator.py \
+  server/install.py \
   server/job_apply_mixin.py \
   server/job_git_utils.py \
   server/job_qa_mixin.py \
   server/job_salvage_mixin.py \
+  server/jobs.py \
+  server/main.py \
+  server/mcp_stdio.py \
+  server/model_routes.py \
+  server/prewalk.py \
   server/rate_card.json \
   server/rate_card.py \
+  server/receipts.py \
+  server/regions.py \
+  server/repo_map.py \
+  server/review_bundle.py \
+  server/runtime_env.py \
   server/settings_catalog.py \
+  server/task_graph.py \
+  server/telemetry.py \
   server/test_discovery.py \
+  server/true_cost.py \
+  server/verification_policy.py \
+  server/verify.py \
   server/worker_prompt_builder.py \
   server/worker_sandbox.py \
-  tests/fixtures/opencode_config_schema.json \
-  server/telemetry.py \
-  server/verification_policy.py; do
+  server/writers.py \
+  tests/fixtures/opencode_config_schema.json; do
   require_file "$root/$rel"
 done
 

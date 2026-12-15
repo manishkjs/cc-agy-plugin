@@ -344,7 +344,7 @@ class TestBinaryDiscoveryAndOfflineReadiness:
 
 class TestUsageAndModelMapping:
     def test_convert_agy_usage_zero_double_counting(self):
-        # In agy `steps/json_output.go`:
+        # In agy JSON output:
         # input_tokens = uncached input (1000)
         # cache_read_tokens = cached input (4000)
         # output_tokens = candidates + thinking (700)

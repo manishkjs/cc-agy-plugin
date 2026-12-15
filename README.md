@@ -7,13 +7,13 @@
 <p align="center">
   <a href="https://github.com/manishkjs/cc-agy-plugin/actions/workflows/validate.yml"><img src="https://github.com/manishkjs/cc-agy-plugin/actions/workflows/validate.yml/badge.svg" alt="Validate"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License: Apache 2.0"></a>
-  <a href=".claude-plugin/plugin.json"><img src="https://img.shields.io/badge/version-0.4.3-1a73e8" alt="Version"></a>
+  <a href=".claude-plugin/plugin.json"><img src="https://img.shields.io/badge/version-0.4.4-1a73e8" alt="Version"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.10%2B-3776ab" alt="Python 3.10+"></a>
 </p>
 
 **Your coding agent plans and reviews. Gemini workers do the typing.** cc-agy-plugin works inside Claude Code, Cursor, OpenCode, Codex, and Antigravity. When files need to be written, refactored, or debugged, your agent hands a short brief to a Gemini worker that runs in a separate git copy of your repo. The plugin runs your tests on the result, merges only what passes, and writes a signed receipt with the cost in cents.
 
-You keep typing prompts and reviewing diffs the way you do today. In our 26-task benchmark, the cheapest Claude Code setup cost 31% less per task than Opus alone, and it also solved fewer tasks. The [benchmarks](#benchmarks) show every setup, including the ones where the cheaper route solved fewer tasks.
+You keep typing prompts and reviewing diffs the way you do today. See [benchmarks](#benchmarks) for the 26-task evaluation suite status on the current Gemini 4 lineup.
 
 <table>
 <tr><td><b>Lower cost per task</b></td><td>Everyday reads, edits, and test retries run on <code>gemini-4-hydrogen</code>. A stronger Gemini model steps in only when a check fails or a retry is needed.</td></tr>
@@ -158,11 +158,11 @@ A Flash worker turn is capped at `55` tool calls under `balanced` and `100` unde
 
 | Profile | How models are chosen | Best when |
 |:--|:--|:--|
-| `balanced` (default) | Starts on `gemini-4-hydrogen` and moves to `gemini-4-carbon-zero` if a check fails or a retry is needed | Everyday engineering |
+| `balanced` (default) | Starts on `gemini-4-hydrogen` and moves to `gemini-4-neon` if a check fails or a retry is needed | Everyday engineering |
 | `economy` | Keeps every call on `gemini-4-hydrogen` | Tight budgets and well-scoped tasks |
 | `quality` | Starts on `gemini-4-carbon` | Hard multi-file bugs and tricky logic |
 
-Set the profile with `--profile` or `CC_AGY_COST_PROFILE`. A few flags keep you in charge:
+Set the profile with `--profile` or `CC_AGY_COST_PROFILE`, or pick any model directly (for example `gemini-4-hydrogen`, `gemini-4-neon`, or `gemini-4-carbon`). When running through the standalone `agy` CLI, the plugin automatically discovers the models offered to your signed-in seat via `agy models` (cached in `agy_model_catalog.json`) and maps an unavailable default to the closest offered model. A few flags keep you in charge:
 
 - `--no-auto-apply` holds every diff until you approve it.
 - `--max-daily-cents 500` sets a UTC daily spend cap.
@@ -175,20 +175,7 @@ Every flag and environment variable is in the [configuration guide](guides/confi
 
 ## Benchmarks
 
-We ran 26 real repository tasks (10 Python, 10 Go, 6 TypeScript) across 8 setups. Each setup ran each task once, so differences of 1 to 3 tasks are within normal run-to-run noise.
-
-| Setup | Tasks solved | Avg cost / task | vs Opus solo |
-|:--|:--:|:--:|:--:|
-| Claude Code · Opus 5.5 (solo) | 22 / 26 | 87.6¢ | baseline |
-| Claude Code + plugin · Opus + Flash (`economy`) | 15 / 26 | 60.6¢ | -31% |
-| Claude Code + plugin · Flash 3.8 -> Argon (`balanced`) | 21 / 26 | 81.1¢ | -7% |
-| Claude Code + plugin · Opus + Argon (`quality`) | 20 / 26 | 80.0¢ | -9% |
-| Antigravity · Flash (solo) | 18 / 26 | 47.7¢ | -46% |
-| Antigravity · Flash -> Carbon Low | 18 / 26 | 74.9¢ | -14% |
-| Antigravity · Carbon Zero-Think (solo) | 20 / 26 | 93.9¢ | +7% |
-| Antigravity + plugin · Argon + Flash (`economy`) | 15 / 26 | 83.2¢ | -5% |
-
-Opus alone still solves the most tasks. Hidden-test pass counts, per-language splits, and how the runs were priced are in the [full results](guides/benchmarks.md).
+We evaluate changes on a 26-task cross-language suite (10 Python, 10 Go, 6 TypeScript). The previous benchmark table (measured on earlier pre-Gemini-4 models) has been retired while fresh runs on the current `gemini-4-hydrogen`, `gemini-4-neon`, and `gemini-4-carbon` lineup are collected. See [guides/benchmarks.md](guides/benchmarks.md) for the suite breakdown.
 
 Prefer video? Watch the [4m 30s walkthrough](assets/walkthrough.mp4).
 
@@ -211,7 +198,7 @@ Prefer video? Watch the [4m 30s walkthrough](assets/walkthrough.mp4).
 
 | Item | Detail |
 |:--|:--|
-| **Version** | 0.4.3, Apache 2.0 |
+| **Version** | 0.4.4, Apache 2.0 |
 | **Quality** | Automated unit, integration, portability, and guardrail suite (`pytest tests/ -q`; `scripts/validate.sh` checks manifests and synced docs) |
 | **Known gap** | If another process force-kills the plugin server (`SIGKILL`), unapplied worker edits in temporary copies are not auto-applied |
 

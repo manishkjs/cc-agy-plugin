@@ -10,7 +10,7 @@ No. All five hosts load the plugin's routing skill automatically, so you describ
 
 Two layers protect your machine:
 1. **Git worktree isolation (every backend):** Workers edit a standalone git copy of your repository so unverified edits never touch your working tree. Credential environment variables, SSH agent sockets, and git credential helpers are scrubbed from the child environment, and HMAC-SHA256 receipts protect provenance and pre-apply backups.
-2. **OS-level filesystem sandbox (`agy` CLI workers):** On Linux (`bwrap`) and macOS (`sandbox-exec`), `agy` workers run inside an OS filesystem sandbox where `/` is read-only, `/tmp` and `~/.cache` are private tmpfs mounts, `~/.ssh`, `~/.gnupg`, cloud credential folders, `.netrc`, `.git-credentials`, sibling worktrees, and the plugin receipt store (`.hmac_key`) are masked (including symlink targets), and `~/.gemini/antigravity-cli` config/MCP/plugin files are mounted read-only. Pass `--worker-sandbox required` (`CC_AGY_WORKER_SANDBOX=required`) to refuse execution when neither OS sandbox backend is available.
+2. **OS-level filesystem sandbox (`agy` CLI workers):** On Linux (`bwrap`) and macOS (`sandbox-exec`), `agy` workers run inside an OS filesystem sandbox where `/` is read-only, `/tmp` and `~/.cache` are private tmpfs mounts on Linux, `~/.ssh`, `~/.gnupg`, cloud credential folders, `.netrc`, `.git-credentials`, sibling worktrees, and the plugin receipt store (`.hmac_key`) are masked (including symlink targets), and `~/.gemini/antigravity-cli` config/MCP/plugin files are mounted read-only. On macOS, `sandbox-exec` keeps `~/Library/Keychains` readable and writable so `agy` can read and refresh its login-keychain OAuth token, and shares `/private/tmp` and `/private/var/folders`. Because `agy` runs inside the sandbox and must reach Gemini APIs, outbound network access remains open (masking `ssh` and `git-remote-*` prevents accidental git pushes rather than arbitrary network calls from subprocesses). Under the default `CC_AGY_WORKER_SANDBOX=auto`, hosts without `bwrap` or `sandbox-exec` (such as Windows or restricted containers) fall back to running `agy` without `--dangerously-skip-permissions` and attach a `containment_warning` on writable runs; pass `--worker-sandbox required` (`CC_AGY_WORKER_SANDBOX=required`) to fail closed instead.
 
 ## What if I do not want anything applied without my review?
 
@@ -38,7 +38,7 @@ In `$CC_AGY_DATA_DIR` or `$CLAUDE_PLUGIN_DATA`, defaulting to `~/.cache/cc-agy-p
 
 ## Which Gemini models does it use?
 
-`gemini-4-hydrogen` by default. Under `balanced`, a failed check moves the job to `gemini-4-carbon-zero` (and `prewalk=true` runs Turn 1 planning plus the first edit on `gemini-4-carbon` before handing off to `gemini-4-hydrogen`). Under `quality`, jobs start on `gemini-4-carbon`. You can override the model per call or with `CC_AGY_DEFAULT_DELEGATE_MODEL` and `CC_AGY_DEFAULT_ASK_MODEL`.
+`gemini-4-hydrogen` by default. Under `balanced`, a failed check moves the job to `gemini-4-neon` (and `prewalk=true` runs Turn 1 planning plus the first edit on `gemini-4-carbon` before handing off to `gemini-4-hydrogen`). Under `quality`, jobs start on `gemini-4-carbon`. You can override the model per call or with `CC_AGY_DEFAULT_DELEGATE_MODEL` and `CC_AGY_DEFAULT_ASK_MODEL`.
 
 ## Why is the plugin's token total higher than the one `agy` prints?
 

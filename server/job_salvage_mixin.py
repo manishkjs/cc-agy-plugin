@@ -641,6 +641,11 @@ class JobSalvageMixin:
             )
         return dropped
 
+    def has_running_workers(self) -> bool:
+        """Return True when at least one background worker future is still running."""
+        with self._lock:
+            return any(not fut.done() for fut in self._futures.values())
+
     def mark_running_interrupted(self) -> list[str]:
         """Called when the MCP server is shutting down: terminate active workers first, record unfinished jobs as
         interrupted instead of leaving them 'running', preserve any live worktree diff, and salvage clean edits."""

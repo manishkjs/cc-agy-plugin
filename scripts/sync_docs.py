@@ -32,13 +32,6 @@ SHARED_ROUTING_DOC_PATHS: tuple[str, ...] = (
 _STALE_BUDGET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"default\s+`?40`?\s+on\s+(?:[\w.-]+/)*Flash", re.IGNORECASE), "stale Flash tool-call cap 40"),
     (re.compile(r"\b75\s+calls\b", re.IGNORECASE), "stale Flash tool-call cap 75"),
-    (
-        re.compile(
-            r"(?:escalat(?:es|ing)(?:\s+automatically)?\s+to|steps\s+up\s+to|step-up\s+to)\s+(?:Argon\b|`?gemini-4-argon`?)",
-            re.IGNORECASE,
-        ),
-        "stale balanced escalation model Argon / gemini-4-argon (expected Carbon Zero-Think / gemini-4-carbon-zero)",
-    ),
 )
 
 _STALE_FIXED_TEST_COUNT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (

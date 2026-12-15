@@ -490,6 +490,44 @@ def redact_api_keys(
     return _redact_obj_values(cloned, secrets)
 
 
+def _scrub_obj_values(
+    obj: Any,
+    replacements: tuple[tuple[str, str], ...],
+    path_replacements: tuple[tuple[str, str], ...] = (),
+) -> Any:
+    """Recursively replace sensitive substrings in values (and path-like dict keys only)."""
+    if isinstance(obj, dict):
+        out: dict[Any, Any] = {}
+        for k, v in obj.items():
+            new_k = k
+            if isinstance(k, str) and path_replacements and ("/" in k or "\\" in k):
+                for old, new in path_replacements:
+                    new_k = new_k.replace(old, new)
+            out[new_k] = _scrub_obj_values(v, replacements, path_replacements)
+        return out
+    if isinstance(obj, list):
+        return [_scrub_obj_values(item, replacements, path_replacements) for item in obj]
+    if isinstance(obj, str):
+        updated = obj
+        for old, new in replacements:
+            updated = updated.replace(old, new)
+        return updated
+    return obj
+
+
+def _is_scrubbable_root_path(path_str: str) -> bool:
+    """Return False for filesystem roots like `/` or `C:\\` so scrubbing never mangles every separator."""
+    if not path_str or path_str in ("/", "\\"):
+        return False
+    p = Path(path_str)
+    if p.parent == p:
+        return False
+    # Handle Windows drive-root strings even when running under POSIX.
+    if len(path_str) == 3 and path_str[1] == ":" and path_str[2] in ("/", "\\"):
+        return False
+    return True
+
+
 def scrub_receipt_for_export(
     receipt: dict[str, Any],
     *,
@@ -499,25 +537,26 @@ def scrub_receipt_for_export(
 ) -> dict[str, Any]:
     """Return a copy of a receipt with paying project IDs, API keys, and host paths scrubbed."""
     redacted = redact_api_keys(receipt, api_key=api_key)
-    raw_json = json.dumps(redacted, sort_keys=True)
+    replacements: list[tuple[str, str]] = []
+    path_replacements: list[tuple[str, str]] = []
     proj = project_id or receipt.get("vertex_project")
     if proj and isinstance(proj, str) and proj not in ("<paying-project>", ""):
-        escaped_proj = json.dumps(proj)[1:-1]
-        if escaped_proj:
-            raw_json = raw_json.replace(escaped_proj, "<paying-project>")
+        replacements.append((proj, "<paying-project>"))
     if workspace_root and isinstance(workspace_root, str):
         norm_ws = str(Path(workspace_root).resolve())
-        escaped_ws = json.dumps(norm_ws)[1:-1]
-        if escaped_ws:
-            raw_json = raw_json.replace(escaped_ws, "/workspace")
+        if _is_scrubbable_root_path(norm_ws):
+            replacements.append((norm_ws, "/workspace"))
+            path_replacements.append((norm_ws, "/workspace"))
     from server.runtime_env import user_home
 
     home_dir = str(user_home())
-    if home_dir and home_dir != "/":
-        escaped_home = json.dumps(home_dir)[1:-1]
-        if escaped_home:
-            raw_json = raw_json.replace(escaped_home, "/home/user")
-    scrubbed = json.loads(raw_json)
+    if _is_scrubbable_root_path(home_dir):
+        replacements.append((home_dir, "/home/user"))
+        path_replacements.append((home_dir, "/home/user"))
+    # Sort longest first so a project_id matching a username/segment never breaks path scrubbing.
+    replacements.sort(key=lambda pair: len(pair[0]), reverse=True)
+    path_replacements.sort(key=lambda pair: len(pair[0]), reverse=True)
+    scrubbed = _scrub_obj_values(redacted, tuple(replacements), tuple(path_replacements))
     if "vertex_project" in scrubbed and scrubbed["vertex_project"] is not None:
         scrubbed["vertex_project"] = "<paying-project>"
     if "api_key" in scrubbed:

@@ -95,7 +95,7 @@ def test_agy_template_is_a_named_map_with_anchored_matchers() -> None:
         want = cc_event.get(event, event)
         if event in ("PreToolUse", "PostToolUse"):
             (group,) = entries
-            # agy compiles each matcher as RE2 `\A(?:...)\z` (jsonhook.go MatchesToolName).
+            # agy compiles each matcher as RE2 `\A(?:...)\z`.
             anchored = re.compile(r"\A(?:" + group["matcher"] + r")\Z")
             handlers = group["hooks"]
         else:

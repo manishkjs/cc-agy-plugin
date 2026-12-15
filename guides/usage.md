@@ -34,6 +34,6 @@ Every worker digest reports a `verification` mode, so you always know how a chan
 
 **Projects without tests (`verification: "smoke_only"`).** When no test command is given or detected, the plugin runs fast read-only syntax and compile checks on every changed file: Python parse and import, `tsc --noEmit` with your repo's TypeScript, `node --check`, `go build`, `cargo check --offline`, `bash -n`, and JSON validation.
 
-Files that fail to parse or compile are rejected and escalated to `gemini-4-carbon-zero` under `balanced` (`gemini-4-carbon` under `quality`). When the smoke checks pass, the digest tells your lead agent to review the diff line by line against your request before finishing.
+Files that fail to parse or compile are rejected and escalated to `gemini-4-neon` under `balanced` (`gemini-4-carbon` under `quality`). When the smoke checks pass, the digest tells your lead agent to review the diff line by line against your request before finishing.
 
 [Back to the README](../README.md)

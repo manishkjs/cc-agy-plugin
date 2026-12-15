@@ -1,8 +1,8 @@
 """Standalone Antigravity CLI (`agy`) runtime adapter for Gemini Enterprise seats.
 
-Cloud Code PA rejects `useragent.SDK` requests on the Business OAuth path
+The Gemini Enterprise OAuth endpoint rejects Antigravity SDK requests
 (`The Antigravity SDK is not available on an enterprise account`), while
-explicitly permitting `useragent.CLI` (`Antigravity CLI` / `agy`). This module
+permitting the standalone CLI (`Antigravity CLI` / `agy`). This module
 discovers or bootstraps the external `agy` binary (skipping Google-internal
 `jetski` builds), inspects local OAuth readiness without echoing tokens, maps
 `agy` headless JSON / `stream-json` envelopes and token usage to Vertex/GenAI
@@ -154,14 +154,14 @@ _AGY_VERSION_LINE_RE = re.compile(
 _AGY_SETTINGS_FLAG_RE = re.compile(r"(?:^|\s)--settings(?:\s|=|$)")
 
 # Ephemeral `--settings` deny lists applied whenever `agy --help` advertises
-# `--settings` (introduced in `agy` 1.5.8). Covers all 8 upstream permission
-# actions (`cli_setting_manager.go`: `command`, `unsandboxed`, `read_file`,
+# `--settings` (introduced in `agy` 1.5.8). Covers all 8 `agy` permission
+# actions (`command`, `unsandboxed`, `read_file`,
 # `write_file`, `read_url`, `execute_url`, `download_url`, `mcp`). Clearing
 # `"allow": []` prevents saved global `settings.json` allowlists from leaking,
 # while setting `"toolPermission"` to `"request-review"` (when workspace reads
 # are allowed) or `"strict"` (when toolless) overrides any saved
 # `"always-proceed"` without turning workspace `read_file` into a soft-denied
-# prompt under upstream `PermissionGrantsFor` (`cli/backend/server.go:2218`).
+# prompt.
 _AGY_READ_ONLY_DENY_RULES = (
     "write_file(*)",
     "command(*)",
@@ -963,7 +963,7 @@ def ensure_enterprise_seat_ready(env: Mapping[str, str] | None = None) -> None:
 def stored_token_onboarding_gap(token_file: Path) -> str | None:
     """Return why `agy` would reject a saved GCP token for missing onboarding, else None.
 
-    Mirrors `keyringAuth.TryAuth` in agy (`cli/backend/auth/keyring.go`): a token saved with
+    Matches `agy`'s keyring auth check: a token saved with
     `auth_method == "gcp"` whose `user_tier` AND `project_id` are both empty is treated as
     "incomplete GCP onboarding" and agy signs the user out. Only this case can be repaired
     without a new sign-in (see `server.agy_login.heal_enterprise_token`).
@@ -1034,7 +1034,7 @@ def stored_token_problem(token_file: Path) -> str | None:
 def _platform_keeps_token_in_keychain(source: Mapping[str, str]) -> bool:
     """True where agy stores its sign-in token in an OS keyring instead of a file.
 
-    Mirrors agy's own rule (`shouldBypassKeyring` in `code_assist_client/keyring_detector.go`):
+    Matches `agy`'s own keyring bypass rule:
     agy uses the keyring unless it detects SSH, WSL, a container, or (on Linux) no D-Bus session
     bus. So a missing token file is normal on a macOS/Windows/Linux desktop, but over SSH or on a
     headless Linux server the token file is the only copy.
@@ -1888,7 +1888,7 @@ def _resolve_or_bootstrap_agy_bin(env: Mapping[str, str] | None = None) -> str:
 def convert_agy_usage_to_vertex(agy_usage: Mapping[str, Any] | None) -> dict[str, int]:
     """Convert `agy` `JSONUsage` into Vertex/GenAI `usage_metadata` without double-counting.
 
-    In `agy` (`steps/json_output.go`):
+    In `agy` JSON output:
     - `input_tokens` = uncached prompt tokens
     - `cache_read_tokens` = cached prompt tokens
     - `output_tokens` = total generated tokens INCLUDING `thinking_tokens`
@@ -2275,7 +2275,7 @@ def select_fallback_agy_model(
         return None
     req_low = (requested_model or "").lower()
     want_fast = is_fast_workhorse_model(req_low)
-    want_pro = ("carbon" in req_low) or ("pro" in req_low) or not want_fast
+    want_pro = ("carbon" in req_low) or ("neon" in req_low) or ("pro" in req_low) or not want_fast
     eff_low = (requested_effort or "").strip().lower()
 
     best_score: tuple[int, int, int, int, int] | None = None
@@ -2288,7 +2288,7 @@ def select_fallback_agy_model(
         if "lite" in low and "lite" not in req_low:
             continue
         is_fast = is_fast_workhorse_model(low)
-        is_frontier = ("carbon" in low) or ("pro" in low)
+        is_frontier = ("carbon" in low) or ("neon" in low) or ("pro" in low)
         if want_fast and not is_fast:
             continue
         if want_pro and not want_fast and not is_frontier:
@@ -2297,7 +2297,7 @@ def select_fallback_agy_model(
         ver_match = re.search(r"gemini[\s\-]*(\d+)(?:\.(\d+))?", low)
         major = int(ver_match.group(1)) if ver_match else 0
         minor = int(ver_match.group(2)) if (ver_match and ver_match.group(2)) else 0
-        family_bonus = 1 if any(fam in req_low and fam in low for fam in ("carbon", "hydrogen")) else 0
+        family_bonus = 1 if any(fam in req_low and fam in low for fam in ("carbon", "neon", "hydrogen")) else 0
 
         eff_bonus = 0
         if eff_low:
@@ -2646,19 +2646,150 @@ def _start_stdin_writer(proc: subprocess.Popen[bytes], prompt_text: str) -> thre
     return thread
 
 
-def _start_pipe_chunk_drainer(stream: Any, chunks: list[bytes]) -> threading.Thread:
-    """Spawn a daemon thread that drains binary chunks from `stream` into `chunks` until EOF."""
+_STDERR_MAX_CAPTURE_BYTES = 256 * 1024
+_STDOUT_JSON_MAX_CAPTURE_BYTES = 64 * 1024 * 1024
+_STREAM_NON_RESULT_LINE_MAX_BYTES = 2 * 1024 * 1024
+_STREAM_LINE_QUEUE_SOFT_MAX = 10_000
+_TERMINAL_RESULT_LINE_RE = re.compile(rb'(?<!\\)"(?:event|type)"\s*:\s*"result"', re.IGNORECASE)
+_NON_RESULT_TOP_KIND_RE = re.compile(rb'^\s*\{\s*"(?:event|type)"\s*:\s*"(?!result")', re.IGNORECASE)
+_NON_DELTA_STEP_HINT_RE = re.compile(rb'(?<!\\)"(?:usage|tool_info|tool_name|tool_use)"')
+
+
+def _is_terminal_ndjson_line(raw_line: bytes, *, is_complete: bool = True) -> bool:
+    """Return True only when the top-level JSON event/type is `result` (ignoring nested objects)."""
+    if _TERMINAL_RESULT_LINE_RE.search(raw_line) is None:
+        return False
+    if _NON_RESULT_TOP_KIND_RE.match(raw_line) is not None:
+        return False
+    if is_complete and len(raw_line) <= _STDOUT_JSON_MAX_CAPTURE_BYTES:
+        try:
+            evt = json.loads(raw_line.decode("utf-8", errors="replace"))
+        except ValueError:
+            return False
+        if not isinstance(evt, dict):
+            return False
+        return str(evt.get("event") or evt.get("type") or "").strip().lower() == "result"
+    return True
+
+
+def _compact_oversized_stream_line(raw_line: bytes) -> bytes | None:
+    """Salvage lightweight `usage`, `tool_info.name`, and `step_index` from an oversized frame."""
+    try:
+        evt = json.loads(raw_line.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+    if not isinstance(evt, dict):
+        return None
+    kind = str(evt.get("event") or evt.get("type") or "").strip().lower()
+    compact: dict[str, Any] = {}
+    if isinstance(evt.get("conversation_id"), str) and evt["conversation_id"]:
+        compact["conversation_id"] = evt["conversation_id"]
+    if kind == "step_update" and isinstance(evt.get("step_update"), dict):
+        su = evt["step_update"]
+        su_out: dict[str, Any] = {}
+        if isinstance(su.get("conversation_id"), str) and su["conversation_id"]:
+            su_out["conversation_id"] = su["conversation_id"]
+        if isinstance(su.get("step_index"), int) and not isinstance(su.get("step_index"), bool):
+            su_out["step_index"] = su["step_index"]
+        if isinstance(su.get("usage"), dict):
+            su_out["usage"] = su["usage"]
+        t_info = su.get("tool_info")
+        if isinstance(t_info, dict) and isinstance(t_info.get("name"), str) and t_info["name"]:
+            su_out["tool_info"] = {"name": t_info["name"]}
+        elif isinstance(su.get("tool_name"), str) and su["tool_name"]:
+            su_out["tool_name"] = su["tool_name"]
+        if not su_out:
+            return None
+        compact["type"] = "step_update"
+        compact["step_update"] = su_out
+        return json.dumps(compact, separators=(",", ":")).encode("utf-8") + b"\n"
+    if kind == "assistant" and isinstance(evt.get("message"), dict):
+        content = evt["message"].get("content")
+        if isinstance(content, list):
+            blocks = [
+                {"type": "tool_use", "name": b["name"]}
+                for b in content
+                if isinstance(b, dict) and b.get("type") == "tool_use" and isinstance(b.get("name"), str)
+            ]
+            if blocks:
+                compact["type"] = "assistant"
+                compact["message"] = {"content": blocks}
+                return json.dumps(compact, separators=(",", ":")).encode("utf-8") + b"\n"
+    return None
+
+
+def _start_pipe_chunk_drainer(
+    stream: Any,
+    chunks: list[bytes],
+    *,
+    max_bytes: int | None = None,
+    keep_tail: bool = True,
+    truncated: threading.Event | None = None,
+) -> threading.Thread:
+    """Spawn a daemon thread that drains `stream` until EOF while keeping retained bytes bounded.
+
+    Always reads until EOF so the child process never blocks on a full OS pipe. When `max_bytes`
+    is exceeded and `keep_tail=True`, publishes the leading and trailing halves around a marker
+    incrementally (and on EOF) so open pipes still surface recent trailing errors; when
+    `keep_tail=False`, stops storing extra bytes and sets `truncated` so callers can fail
+    explicitly instead of parsing spliced JSON.
+    """
+    head_limit = (max_bytes // 2) if (max_bytes is not None and max_bytes > 0) else 0
+    tail_limit = (max_bytes - head_limit) if (max_bytes is not None and max_bytes > 0) else 0
 
     def _drain() -> None:
         assert stream is not None
+        read_fn = getattr(stream, "read1", stream.read)
+        stored = 0
+        overflowed = False
+        dropped = 0
+        head_bytes = b""
+        tail = bytearray()
+
+        def _publish_overflow() -> None:
+            marker = f"\n...[truncated {dropped} bytes]...\n".encode("ascii")
+            chunks[:] = [head_bytes, marker, bytes(tail)]
+
         try:
             while True:
-                chunk = stream.read(8192)
+                chunk = read_fn(8192)
                 if not chunk:
                     break
-                chunks.append(chunk)
+                if max_bytes is None:
+                    chunks.append(chunk)
+                    continue
+                if not overflowed and stored + len(chunk) <= max_bytes:
+                    chunks.append(chunk)
+                    stored += len(chunk)
+                    continue
+                if not overflowed:
+                    overflowed = True
+                    if truncated is not None:
+                        truncated.set()
+                    if keep_tail and max_bytes > 0:
+                        combined = b"".join(chunks) + chunk
+                        head_bytes = combined[:head_limit]
+                        tail_start = max(head_limit, len(combined) - tail_limit)
+                        tail = bytearray(combined[tail_start:])
+                        dropped = len(combined) - len(head_bytes) - len(tail)
+                        _publish_overflow()
+                    else:
+                        dropped = len(chunk)
+                    continue
+                if keep_tail and tail_limit > 0:
+                    tail.extend(chunk)
+                    excess = len(tail) - tail_limit
+                    if excess > 0:
+                        del tail[:excess]
+                        dropped += excess
+                    _publish_overflow()
+                else:
+                    dropped += len(chunk)
         except (OSError, ValueError):
             pass
+        finally:
+            if overflowed and keep_tail and max_bytes is not None:
+                _publish_overflow()
 
     thread = threading.Thread(target=_drain, daemon=True)
     thread.start()
@@ -2803,13 +2934,43 @@ def _run_stream_json_turn(
     stderr_chunks: list[bytes] = []
     line_q: queue.Queue[bytes | None] = queue.Queue()
 
+    stream_result_truncated = threading.Event()
+
     def _drain_stdout_lines() -> None:
         assert proc.stdout is not None
         try:
             while True:
-                ln = proc.stdout.readline()
+                ln = proc.stdout.readline(_STDOUT_JSON_MAX_CAPTURE_BYTES)
                 if not ln:
                     break
+                if len(ln) >= _STDOUT_JSON_MAX_CAPTURE_BYTES and not ln.endswith(b"\n"):
+                    # Discard the remainder of a runaway line without blocking EOF; mark truncation
+                    # so an oversized terminal `result` frame fails closed instead of returning ok=True.
+                    non_result_top = _NON_RESULT_TOP_KIND_RE.match(ln) is not None
+                    saw_result = False if non_result_top else _is_terminal_ndjson_line(ln, is_complete=False)
+                    prev_tail = ln[-64:]
+                    while True:
+                        extra = proc.stdout.readline(65536)
+                        if not extra:
+                            break
+                        if not non_result_top and not saw_result and _is_terminal_ndjson_line(prev_tail + extra, is_complete=False):
+                            saw_result = True
+                        prev_tail = extra[-64:]
+                        if extra.endswith(b"\n"):
+                            break
+                    if saw_result:
+                        stream_result_truncated.set()
+                    continue
+                is_terminal = _is_terminal_ndjson_line(ln)
+                if not is_terminal:
+                    over_size = len(ln) > _STREAM_NON_RESULT_LINE_MAX_BYTES
+                    over_queue = line_q.qsize() >= _STREAM_LINE_QUEUE_SOFT_MAX
+                    if over_size or over_queue:
+                        if _NON_DELTA_STEP_HINT_RE.search(ln) is not None:
+                            compacted = _compact_oversized_stream_line(ln)
+                            if compacted is not None:
+                                line_q.put(compacted)
+                        continue
                 line_q.put(ln)
         except (OSError, ValueError):
             pass
@@ -2818,7 +2979,9 @@ def _run_stream_json_turn(
 
     t_out = threading.Thread(target=_drain_stdout_lines, daemon=True)
     t_out.start()
-    t_err = _start_pipe_chunk_drainer(proc.stderr, stderr_chunks)
+    t_err = _start_pipe_chunk_drainer(
+        proc.stderr, stderr_chunks, max_bytes=_STDERR_MAX_CAPTURE_BYTES, keep_tail=True
+    )
     t_in = _start_stdin_writer(proc, prompt_text)
 
     resolved_conv_id = conversation_id or ""
@@ -3080,6 +3243,7 @@ def _run_stream_json_turn(
         }
 
     missing_envelope = final_result_obj is None and not streamed_text
+    truncated_result = stream_result_truncated.is_set() and not got_result_frame
     abnormal_finish = bool(finished_reason_err or finished_reason)
     has_non_error_result = got_result_frame and status_str != "ERROR" and not err_str and not abnormal_finish
     failed = (
@@ -3087,10 +3251,16 @@ def _run_stream_json_turn(
         or bool(err_str)
         or abnormal_finish
         or missing_envelope
+        or truncated_result
         or (proc.returncode != 0 and not has_non_error_result)
     )
     if failed:
-        if finished_reason_err:
+        if truncated_result:
+            combined_err = (
+                f"Antigravity CLI stream-json result frame exceeded the {_STDOUT_JSON_MAX_CAPTURE_BYTES}-byte "
+                "safety limit and was truncated."
+            )
+        elif finished_reason_err:
             combined_err = finished_reason_err
         elif finished_reason:
             detail = err_str or stderr_text
@@ -3809,10 +3979,19 @@ def _run_json_envelope_once(
     timed_out_flag = threading.Event()
     stdout_chunks: list[bytes] = []
     stderr_chunks: list[bytes] = []
+    stdout_truncated = threading.Event()
 
     t_in = _start_stdin_writer(proc, prompt_text)
-    t_out = _start_pipe_chunk_drainer(proc.stdout, stdout_chunks)
-    t_err = _start_pipe_chunk_drainer(proc.stderr, stderr_chunks)
+    t_out = _start_pipe_chunk_drainer(
+        proc.stdout,
+        stdout_chunks,
+        max_bytes=_STDOUT_JSON_MAX_CAPTURE_BYTES,
+        keep_tail=False,
+        truncated=stdout_truncated,
+    )
+    t_err = _start_pipe_chunk_drainer(
+        proc.stderr, stderr_chunks, max_bytes=_STDERR_MAX_CAPTURE_BYTES, keep_tail=True
+    )
 
     try:
         if stop_event is None:
@@ -3845,7 +4024,7 @@ def _run_json_envelope_once(
             t_err.join(timeout=0.25)
         _close_proc_pipes_safely(proc, stdout_thread=t_out, stderr_thread=t_err)
 
-    stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace").strip()
+    stdout_text = "" if stdout_truncated.is_set() else b"".join(stdout_chunks).decode("utf-8", errors="replace").strip()
     stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
 
     parsed: dict[str, Any] | None = None
@@ -3900,6 +4079,21 @@ def _run_json_envelope_once(
         if conv_id_out:
             err.partial_agy_conversation_id = conv_id_out  # type: ignore[attr-defined]
         raise err
+
+    if stdout_truncated.is_set():
+        return {
+            "ok": False,
+            "error": (
+                f"Antigravity CLI stdout exceeded the {_STDOUT_JSON_MAX_CAPTURE_BYTES}-byte safety limit "
+                "and was truncated to protect memory."
+            ),
+            "finished_reason": finished_reason,
+            "settings_enforced": settings_enforced,
+            "usage": vertex_usage,
+            "parsed": None,
+            "conversation_id": conv_id_out,
+            "num_turns": num_turns_out,
+        }
 
     status_str = str(parsed.get("status") or "").upper() if isinstance(parsed, dict) else ""
     err_field = ""

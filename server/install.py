@@ -1144,7 +1144,7 @@ def install_agy(
     plugin_manifest = {
         "name": PLUGIN_NAME,
         "displayName": PLUGIN_NAME,
-        "version": "0.4.3",
+        "version": "0.4.4",
         "description": (
             "Delegate coding, multi-file edits, and test loops to fast, low-cost Gemini workers "
             "in isolated git worktrees with signed cost receipts."
@@ -1177,7 +1177,7 @@ AGY_HOOKS_KEY = PLUGIN_NAME
 AGY_HOOK_SCOPES = ("config", "plugin")
 # Events Codex 0.118 `codex-rs/hooks/src/engine/config.rs` deserializes.
 CODEX_HOOK_EVENTS = ("PreToolUse", "PostToolUse", "SessionStart", "UserPromptSubmit", "Stop")
-# Events agy `cortex/customization/hooks/jsonhook/jsonhook.go` JSONHookSpec accepts.
+# Hook events accepted by the standalone `agy` CLI JSON hook spec.
 AGY_HOOK_EVENTS = ("SessionStart", "PreInvocation", "PostInvocation", "Stop", "PreToolUse", "PostToolUse")
 _HOOK_COMMAND_TEMPLATE_RE = re.compile(r"\A@PYTHON@ @PLUGIN_ROOT@/(?P<rel>\S+)(?P<rest>.*)\Z", re.S)
 
@@ -3234,7 +3234,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Connection mode: 'gemini-enterprise' / 'agy-cli' (included seat quota via standalone `agy` CLI), 'api-key', 'vertex', 'gateway', or 'auto' (default: auto).",
     )
     parser.add_argument("--profile", choices=COST_PROFILES, default="balanced",
-                        help="economy: Hydrogen only; balanced: Hydrogen, escalating to Carbon Zero-Think on failure; quality: Carbon first.")
+                        help="economy: Hydrogen only; balanced: Hydrogen, escalating to Neon on failure; quality: Carbon first.")
     parser.add_argument("--project", default=None, help="Google Cloud project ID (required for pay-as-you-go Vertex AI).")
     parser.add_argument("--location", default=None, help="Vertex AI region (for example 'global' or 'us-central1').")
     parser.add_argument("--base-url", default=None, help="Optional AI gateway base URL (sets CC_AGY_VERTEX_BASE_URL).")
