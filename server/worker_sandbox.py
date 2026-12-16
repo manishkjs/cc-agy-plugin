@@ -6,13 +6,19 @@ only an instruction. This module makes the operating system enforce it instead:
 
 - Linux uses `bwrap` (bubblewrap). The whole filesystem is mounted read-only, the job's
   isolated repo copy and `agy`'s own runtime state directory are writable (while persistent
-  `settings.json`, `mcp/`, `plugins/`, `builtin/`, `bin/`, and `updater/` inside `agy`'s
-  config directory stay read-only), `/tmp`, `~/.cache`, the plugin data directory
+  `settings.json`, `mcp/`, `plugins/`, `builtin/`, and `updater/` inside `agy`'s config
+  directory stay read-only, and `bin/` is overlaid with a private per-job `tmpfs` keeping
+  existing non-shim entries read-only so `agy` can write its runtime `agentapi` shim
+  without persisting files across sessions), `/tmp`, `~/.cache`, the plugin data directory
   (`.hmac_key` and receipts), and sibling worktrees are replaced with private `tmpfs`
   mounts, and credential stores (including symlinked dotfiles) are hidden.
 - macOS uses `sandbox-exec` with a Seatbelt profile that denies writes outside the same
-  places (while protecting `agy`'s persistent settings/plugins/MCP subpaths) and denies
-  reads of the same credential stores and plugin data/worktree directories (except
+  places (protecting `agy`'s persistent settings/plugins/MCP/`bin` subpaths and their
+  symlink targets, and pre-staging the `agentapi` shim on the host when the launched binary
+  is supplied; note that Seatbelt has no per-job `tmpfs`, so if a concurrent interactive
+  `agy` invocation uses a different path string on the same shared `agentapi` shim, a
+  running worker's shell commands may hit `EPERM`) and denies reads of the same credential
+  stores and plugin data/worktree directories (except
   `~/Library/Keychains`, which stays readable and writable for `agy`'s keyring OAuth token,
   and `~/.gemini/config/projects`, which stays readable and writable for `agy` project
   descriptors while `~/.gemini/config` settings/plugins/MCP and `outside-of-project.json`
@@ -38,9 +44,12 @@ import contextlib
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 from typing import Any
 
@@ -159,6 +168,16 @@ _READONLY_CONFIG_FILES = (
     "instructions.md",
 )
 
+# `agy` ensures an executable `agentapi` shim (staged via `.agentapi.*.tmp`) exists inside
+# `<config_dir>/bin/` before running shell commands, and aborts commands on EROFS/EPERM if
+# it must write one. Linux `bwrap` overlays `bin/` with a disposable per-job `tmpfs` while
+# macOS Seatbelt keeps `bin/` write-denied and pre-stages the shim from the host.
+_AGENTAPI_SHIM_NAME = "agentapi"
+_MAX_EPHEMERAL_BIN_ENTRIES = 256
+# Absolute paths free of ASCII control characters and double-quote-special Bash metacharacters
+# so `exec "<path>" agentapi "$@"` stays literal (allowing spaces, unicode, `~`, and parentheses).
+_SAFE_SHIM_EXECUTABLE_RE = re.compile(r'^/[^\x00-\x1f\x7f"$`\\!{}]+$')
+
 _SHARED_MULTICALL_BINARIES = frozenset(
     {"git", "busybox", "toybox", "coreutils", "env", "sh", "bash", "dash", "zsh", "ash", "python", "python3"}
 )
@@ -201,7 +220,7 @@ class SandboxPlan:
         backend: `bwrap`, `seatbelt`, or None when the worker is not sandboxed.
         skip_permissions: Whether `agy` may run with `--dangerously-skip-permissions`.
         command_prefix: Arguments to put in front of the `agy` command line.
-        warning: A short note for receipts when the worker is not sandboxed, or None.
+        warning: A short note for receipts when the worker is unsandboxed or downgraded, or None.
     """
 
     mode: str
@@ -283,8 +302,9 @@ def detect_sandbox_backend(env: Mapping[str, str] | None = None) -> tuple[str | 
     """Find a working sandbox launcher for this machine.
 
     The launcher is probed with the exact namespace and mount flags used at launch (`--proc`,
-    `--tmpfs /tmp`, `--unshare-pid`, `--unshare-ipc`, `--new-session`), because `bwrap` can be
-    installed but blocked inside restricted containers. Transient timeouts are not cached.
+    `--tmpfs /tmp`, `--ro-bind-try`, `--unshare-pid`, `--unshare-ipc`, `--new-session`),
+    because `bwrap` can be missing, too old, or blocked inside restricted containers.
+    Transient timeouts are not cached.
 
     Args:
         env: Optional environment mapping; falls back to `os.environ` when None.
@@ -303,6 +323,7 @@ def detect_sandbox_backend(env: Mapping[str, str] | None = None) -> tuple[str | 
             "--dev", "/dev",
             "--proc", "/proc",
             "--tmpfs", "/tmp",
+            "--ro-bind-try", "/nonexistent-cc-agy-probe", "/nonexistent-cc-agy-probe",
             "--unshare-pid",
             "--unshare-ipc",
             "--new-session",
@@ -618,7 +639,199 @@ def _prepare_config_dir_guards(config_dir: Path) -> tuple[tuple[Path, ...], tupl
     return tuple(ro_dirs), tuple(ro_files)
 
 
-def build_bwrap_prefix(
+def _is_agentapi_shim_entry(name: str) -> bool:
+    return name == _AGENTAPI_SHIM_NAME or (
+        name.startswith(f".{_AGENTAPI_SHIM_NAME}.") and name.endswith(".tmp")
+    )
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    return first == second or first in second.parents or second in first.parents
+
+
+def _symlinked_config_guards(config_dir: Path) -> tuple[str, ...]:
+    """Return guarded entries in `config_dir` that are symlinks (swappable in a RW `bwrap` bind)."""
+    found: list[str] = []
+    for name in (*_READONLY_CONFIG_DIRS, *_READONLY_CONFIG_FILES):
+        try:
+            if (config_dir / name).is_symlink():
+                found.append(name)
+        except OSError:
+            continue
+    return tuple(found)
+
+
+def _record_incomplete_confinement(mode: str, backend: str, detail: str, warnings: list[str]) -> None:
+    """Fail closed under `required`, or record a warning while keeping `backend` active under `auto`."""
+    if mode == "required":
+        raise WorkerSandboxError(f"CC_AGY_WORKER_SANDBOX=required, but {detail}.")
+    warnings.append(
+        f"Worker sandbox warning ({detail}): keeping {backend} active for remaining filesystem masking, "
+        "but running without --dangerously-skip-permissions so actions that need approval come back "
+        "as denied_actions."
+    )
+
+
+def _resolve_ephemeral_bin_dir(config_dir: Path) -> Path | None:
+    """Return `config_dir/bin` when it is a real directory strictly inside `config_dir` and unaliased."""
+    raw_bin = config_dir / "bin"
+    try:
+        if raw_bin.is_symlink():
+            return None
+        resolved_cfg = config_dir.resolve()
+        resolved_bin = raw_bin.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if not resolved_bin.is_dir() or resolved_bin == resolved_cfg or resolved_cfg not in resolved_bin.parents:
+        return None
+    for subdir in _READONLY_CONFIG_DIRS:
+        if subdir == "bin":
+            continue
+        try:
+            other = (config_dir / subdir).resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if _paths_overlap(resolved_bin, other):
+            return None
+    return resolved_bin
+
+
+def _bwrap_ephemeral_bin_args(
+    bin_dir: Path,
+    *,
+    priority_names: frozenset[str] = frozenset(),
+) -> tuple[list[str], int]:
+    """Return `(bwrap_args, truncated_count)` for a disposable `bin/` preserving non-shim entries."""
+    args = ["--tmpfs", str(bin_dir)]
+    try:
+        entries = sorted(
+            bin_dir.iterdir(),
+            key=lambda entry: (entry.name not in priority_names, entry.name),
+        )
+    except OSError:
+        return args, 0
+    added = 0
+    truncated = 0
+    for entry in entries:
+        if _is_agentapi_shim_entry(entry.name):
+            continue
+        try:
+            is_link = entry.is_symlink()
+            is_regular_or_dir = False if is_link else (entry.is_file() or entry.is_dir())
+            if not is_link and not is_regular_or_dir:
+                continue
+            if added >= _MAX_EPHEMERAL_BIN_ENTRIES:
+                truncated += 1
+                continue
+            if is_link:
+                # Recreate symlinks instead of bind-mounting their host targets so links
+                # pointing into masked secret directories stay blocked inside the sandbox.
+                args += ["--symlink", os.readlink(entry), str(entry)]
+            else:
+                args += ["--ro-bind-try", str(entry), str(entry)]
+            added += 1
+        except OSError:
+            continue
+    return args, truncated
+
+
+def _priority_bin_names(
+    executable: str | Path | None,
+    *,
+    bin_dir: Path | None = None,
+) -> frozenset[str]:
+    names = {"agy", "webm_encoder"}
+    if executable is None:
+        return frozenset(names)
+    resolved_bin: Path | None = None
+    if bin_dir is not None:
+        try:
+            resolved_bin = bin_dir.resolve()
+        except (OSError, RuntimeError):
+            resolved_bin = bin_dir
+    expanded = os.path.expanduser(os.fspath(executable))
+    exe_path = Path(expanded)
+    if exe_path.name:
+        names.add(exe_path.name)
+    for resolver in (lambda: Path(os.path.abspath(expanded)), exe_path.resolve):
+        with contextlib.suppress(OSError, RuntimeError, ValueError):
+            cand = resolver()
+            if cand.name:
+                names.add(cand.name)
+            if resolved_bin is not None and resolved_bin in cand.parents:
+                names.add(cand.relative_to(resolved_bin).parts[0])
+    return frozenset(names)
+
+
+def _prestage_agentapi_shim(config_dir: Path, executable: str | Path) -> str | None:
+    """Atomically ensure `<config_dir>/bin/agentapi` matches `executable` on the host.
+
+    Used on macOS Seatbelt, which has no per-job `tmpfs` mount and keeps `bin/` read-only.
+    Preserves an already-absolute path string verbatim (without collapsing `//` or `..`) to
+    match the executable path recorded on macOS. Returns a warning string if pre-staging was
+    skipped or failed, or None on success.
+    """
+    if os.name == "nt":
+        return None
+    expanded = os.path.expanduser(os.fspath(executable))
+    exe_str = expanded if os.path.isabs(expanded) else os.path.abspath(expanded)
+    shim_path = config_dir / "bin" / _AGENTAPI_SHIM_NAME
+    if not _SAFE_SHIM_EXECUTABLE_RE.fullmatch(exe_str):
+        return (
+            f"Skipped pre-staging {shim_path} because the `agy` path contains characters unsupported "
+            "by double-quoted shim staging; sandboxed shell commands on macOS may fail."
+        )
+    try:
+        if not Path(exe_str).is_file():
+            return f"Skipped pre-staging {shim_path} because `{exe_str}` does not exist."
+        bin_dir = config_dir / "bin"
+        if bin_dir.is_symlink():
+            return (
+                f"Skipped pre-staging {shim_path} because {bin_dir} is a symlink; "
+                "sandboxed shell commands on macOS may fail."
+            )
+        bin_dir.mkdir(mode=0o700, exist_ok=True)
+        if not bin_dir.is_dir() or bin_dir.is_symlink():
+            return f"Skipped pre-staging {shim_path} because {bin_dir} is not a real directory."
+        if shim_path.is_symlink():
+            return (
+                f"Skipped pre-staging {shim_path} because it is a symlink; "
+                "sandboxed shell commands on macOS may fail."
+            )
+        want = f'#!/bin/sh\nexec "{exe_str}" agentapi "$@"\n'.encode("utf-8")
+        if shim_path.exists():
+            st = shim_path.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                return f"Skipped pre-staging {shim_path} because it is not a regular file."
+            if (st.st_mode & 0o500) == 0o500 and st.st_size == len(want):
+                try:
+                    if shim_path.read_bytes() == want:
+                        return None
+                except OSError:
+                    pass
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{_AGENTAPI_SHIM_NAME}.", suffix=".tmp", dir=str(bin_dir))
+        try:
+            try:
+                os.fchmod(fd, 0o700)
+            except BaseException:
+                os.close(fd)
+                raise
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(want)
+            os.replace(tmp_name, shim_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
+    except OSError as exc:
+        return (
+            f"Could not pre-stage {shim_path} ({exc}); "
+            "sandboxed shell commands on macOS may fail."
+        )
+    return None
+
+
+def _build_bwrap_prefix_with_warnings(
     launcher: str,
     *,
     workspace: Path,
@@ -630,8 +843,10 @@ def build_bwrap_prefix(
     env: Mapping[str, str] | None = None,
     read_only_workspace: bool = False,
     conversation_id: str | None = None,
-) -> list[str]:
-    """Build the `bwrap` arguments that confine one worker. Order matters: later mounts win."""
+    executable: str | Path | None = None,
+) -> tuple[list[str], list[str]]:
+    """Build `(bwrap_args, warnings)` confining one worker. Order matters: later mounts win."""
+    warnings: list[str] = []
     args = [
         launcher,
         "--ro-bind", "/", "/",
@@ -706,11 +921,30 @@ def build_bwrap_prefix(
             args += ["--dev-bind", "/dev/null", key]
 
     # `agy` writes logs, crash reports, and conversation state in `config_dir`, while its
-    # persistent settings, MCP configs, plugins, and binaries are re-bound read-only on top.
+    # persistent settings, MCP configs, and plugins are re-bound read-only on top. When
+    # `config_dir/bin` is a real, unaliased directory (enforced by `plan_worker_sandbox`), it
+    # gets a disposable per-job `tmpfs` (with existing non-shim entries kept read-only) so
+    # `agy` can write its runtime `agentapi` shim without persisting anything to the host.
     args += ["--bind", str(config_dir), str(config_dir)]
     ro_cfg_dirs, ro_cfg_files = _prepare_config_dir_guards(config_dir)
-    for cfg_dir in ro_cfg_dirs:
-        args += ["--ro-bind", str(cfg_dir), str(cfg_dir)]
+    ephemeral_bin = _resolve_ephemeral_bin_dir(config_dir)
+    priority_names = _priority_bin_names(executable, bin_dir=ephemeral_bin)
+    if config_dir.is_dir() and ephemeral_bin is None:
+        warnings.append(
+            f"Did not mount a per-job tmpfs on {config_dir / 'bin'} because it is not a real "
+            "directory or overlaps another protected directory."
+        )
+    for cfg_dir in dict.fromkeys(ro_cfg_dirs):
+        if ephemeral_bin is not None and cfg_dir == ephemeral_bin:
+            bin_args, truncated = _bwrap_ephemeral_bin_args(cfg_dir, priority_names=priority_names)
+            args += bin_args
+            if truncated > 0:
+                warnings.append(
+                    f"Omitted {truncated} extra entries from {cfg_dir} inside the sandbox "
+                    f"(cap: {_MAX_EPHEMERAL_BIN_ENTRIES})."
+                )
+        else:
+            args += ["--ro-bind", str(cfg_dir), str(cfg_dir)]
     for cfg_file in ro_cfg_files:
         args += ["--ro-bind", str(cfg_file), str(cfg_file)]
     brain_dir = config_dir / "brain"
@@ -726,7 +960,110 @@ def build_bwrap_prefix(
 
     ws_flag = "--ro-bind" if read_only_workspace else "--bind"
     args += [ws_flag, str(workspace), str(workspace), "--chdir", str(workspace), "--"]
+    return args, warnings
+
+
+def build_bwrap_prefix(
+    launcher: str,
+    *,
+    workspace: Path,
+    config_dir: Path,
+    home: Path,
+    adc_path: Path | None,
+    readonly_paths: tuple[Path, ...] = (),
+    data_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    read_only_workspace: bool = False,
+    conversation_id: str | None = None,
+    executable: str | Path | None = None,
+) -> list[str]:
+    """Build the `bwrap` arguments that confine one worker. Order matters: later mounts win."""
+    args, _ = _build_bwrap_prefix_with_warnings(
+        launcher,
+        workspace=workspace,
+        config_dir=config_dir,
+        home=home,
+        adc_path=adc_path,
+        readonly_paths=readonly_paths,
+        data_dir=data_dir,
+        env=env,
+        read_only_workspace=read_only_workspace,
+        conversation_id=conversation_id,
+        executable=executable,
+    )
     return args
+
+
+def _resolve_guard_targets(config_dir: Path, name: str, *, is_dir: bool) -> list[Path]:
+    """Return `config_dir/name` plus its resolved target (including dangling symlinks)."""
+    cand = config_dir / name
+    targets = [cand]
+    targets.extend(_resolve_existing_dir(config_dir, name) if is_dir else _resolve_existing_file(config_dir, name))
+    with contextlib.suppress(OSError, RuntimeError):
+        if cand.is_symlink():
+            targets.append(cand.resolve(strict=False))
+    return targets
+
+
+def _enclosing_workspace_targets(
+    workspace: Path,
+    *,
+    config_dir: Path,
+    home: Path,
+    data_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Return labels for sensitive roots enclosed by `workspace` (which mounting it would unmask)."""
+    resolved_home = home.resolve() if home.exists() else home
+    checks: list[tuple[str, Path]] = [("HOME", resolved_home), ("config_dir", config_dir)]
+    if data_dir is not None:
+        checks.append(("data_dir", data_dir))
+    for protected in _protected_plugin_dirs(workspace, home, data_dir=data_dir, env=env):
+        checks.append(("plugin_data", protected))
+    for xdg_dir in _extra_xdg_hidden_dirs(env):
+        checks.append(("XDG_hidden_dir", xdg_dir))
+    labels: list[str] = []
+    for label, target in checks:
+        try:
+            resolved_target = target.resolve() if target.exists() else target
+        except (OSError, RuntimeError):
+            resolved_target = target
+        if workspace == resolved_target or workspace in resolved_target.parents:
+            if label not in labels:
+                labels.append(label)
+    return tuple(labels)
+
+
+def sandbox_backend_usable_for_workspace(
+    *,
+    workspace_dir: str | Path,
+    config_dir: str | Path,
+    data_dir: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when `plan_worker_sandbox` will keep an OS sandbox backend active (read-only)."""
+    try:
+        mode = resolve_sandbox_mode(env)
+    except ValueError:
+        return False
+    if mode == "off":
+        return False
+    backend, launcher, _ = detect_sandbox_backend(env)
+    if backend is None or launcher is None:
+        return False
+    try:
+        workspace = Path(workspace_dir).resolve()
+        config = Path(config_dir).expanduser().resolve()
+        home = Path(_setting(env, "HOME") or Path.home()).expanduser()
+        resolved_data = Path(data_dir).expanduser().resolve() if data_dir else None
+    except (OSError, RuntimeError):
+        return False
+    if mode == "required":
+        if _enclosing_workspace_targets(workspace, config_dir=config, home=home, data_dir=resolved_data, env=env):
+            return False
+        if backend == BACKEND_BWRAP and config.is_dir() and _symlinked_config_guards(config):
+            return False
+    return True
 
 
 def _sbpl_string(path: Path) -> str:
@@ -758,13 +1095,17 @@ def build_seatbelt_profile(
         + ' (literal "/dev/null") (literal "/dev/tty") (regex #"^/dev/fd/"))',
     ]
 
-    ro_cfg_dirs = [config_dir / sub for sub in _READONLY_CONFIG_DIRS]
-    ro_cfg_files = [config_dir / fn for fn in _READONLY_CONFIG_FILES]
+    ro_cfg_dirs: list[Path] = []
+    for sub in _READONLY_CONFIG_DIRS:
+        ro_cfg_dirs.extend(_resolve_guard_targets(config_dir, sub, is_dir=True))
+    ro_cfg_files: list[Path] = []
+    for fn in _READONLY_CONFIG_FILES:
+        ro_cfg_files.extend(_resolve_guard_targets(config_dir, fn, is_dir=False))
     lines.append(
         "(deny file-write* "
-        + " ".join(f"(subpath {_sbpl_string(p)})" for p in ro_cfg_dirs)
+        + " ".join(f"(subpath {_sbpl_string(p)})" for p in dict.fromkeys(ro_cfg_dirs))
         + " "
-        + " ".join(f"(literal {_sbpl_string(p)})" for p in ro_cfg_files)
+        + " ".join(f"(literal {_sbpl_string(p)})" for p in dict.fromkeys(ro_cfg_files))
         + ")"
     )
 
@@ -876,6 +1217,7 @@ def plan_worker_sandbox(
     data_dir: str | Path | None = None,
     read_only_workspace: bool = False,
     conversation_id: str | None = None,
+    executable: str | Path | None = None,
 ) -> SandboxPlan:
     """Decide how to confine one `agy` worker.
 
@@ -888,6 +1230,8 @@ def plan_worker_sandbox(
         data_dir: Explicit plugin data directory holding `.hmac_key` and receipts, or None.
         read_only_workspace: Whether `workspace_dir` itself should be mounted read-only (`plan` mode).
         conversation_id: Active `agy` conversation ID to keep accessible inside `config_dir/conversations`.
+        executable: Path to the `agy` binary being launched, used to prioritize keeping it exposed
+            inside an ephemeral `bin/` mount (Linux) or pre-stage its `agentapi` shim (macOS).
 
     Returns:
         A `SandboxPlan` describing the launcher prefix and permission mode.
@@ -925,10 +1269,36 @@ def plan_worker_sandbox(
     config = Path(config_dir).expanduser().resolve()
     config.mkdir(parents=True, exist_ok=True)
     home = Path(_setting(env, "HOME") or Path.home()).expanduser()
-    adc = Path(adc_path).resolve() if adc_path else None
     resolved_data_dir = Path(data_dir).expanduser().resolve() if data_dir else None
+    enclosing = _enclosing_workspace_targets(
+        workspace, config_dir=config, home=home, data_dir=resolved_data_dir, env=env
+    )
+    skip_permissions = not read_only_workspace
+    plan_warnings: list[str] = []
+    if enclosing:
+        skip_permissions = False
+        _record_incomplete_confinement(
+            mode,
+            backend,
+            f"workspace {workspace} encloses {', '.join(enclosing)}, so mounting it would "
+            "expose enclosed paths inside the workspace",
+            plan_warnings,
+        )
     if backend == BACKEND_BWRAP:
-        prefix = build_bwrap_prefix(
+        sym_guards = _symlinked_config_guards(config)
+        if sym_guards:
+            skip_permissions = False
+            _record_incomplete_confinement(
+                mode,
+                backend,
+                f"guarded path(s) in {config} are symlinks ({', '.join(sym_guards)}) and "
+                "cannot be locked against replacement inside bwrap",
+                plan_warnings,
+            )
+    adc = Path(adc_path).resolve() if adc_path else None
+    raw_executable = os.path.expanduser(os.fspath(executable)) if executable else None
+    if backend == BACKEND_BWRAP:
+        prefix, bwrap_warnings = _build_bwrap_prefix_with_warnings(
             launcher,
             workspace=workspace,
             config_dir=config,
@@ -939,11 +1309,17 @@ def plan_worker_sandbox(
             env=env,
             read_only_workspace=read_only_workspace,
             conversation_id=conversation_id,
+            executable=raw_executable,
         )
+        plan_warnings.extend(bwrap_warnings)
     else:
         if home.is_dir():
             with contextlib.suppress(OSError):
                 (home / ".gemini" / "config" / "projects").mkdir(parents=True, exist_ok=True)
+        if raw_executable is not None:
+            shim_warning = _prestage_agentapi_shim(config, raw_executable)
+            if shim_warning:
+                plan_warnings.append(shim_warning)
         profile = build_seatbelt_profile(
             workspace=workspace,
             config_dir=config,
@@ -958,8 +1334,9 @@ def plan_worker_sandbox(
     return SandboxPlan(
         mode=mode,
         backend=backend,
-        skip_permissions=not read_only_workspace,
+        skip_permissions=skip_permissions,
         command_prefix=tuple(prefix),
+        warning=" ".join(plan_warnings) if plan_warnings else None,
     )
 
 
@@ -988,7 +1365,11 @@ _SANDBOX_REMEDIATION = (
 )
 
 
-def inspect_worker_sandbox(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+def inspect_worker_sandbox(
+    env: Mapping[str, str] | None = None,
+    *,
+    config_dir: str | Path | None = None,
+) -> dict[str, Any]:
     """Summarize the worker sandbox for `doctor` (runs the cached launcher probe, never `agy`)."""
     try:
         mode = resolve_sandbox_mode(env)
@@ -1018,14 +1399,36 @@ def inspect_worker_sandbox(env: Mapping[str, str] | None = None) -> dict[str, An
         if (backend is None and mode == "required")
         else None
     )
+    ok = backend is not None or mode == "auto"
+    active = backend is not None
+    warning: str | None = None
+    if backend == BACKEND_BWRAP and config_dir is not None:
+        sym_guards: tuple[str, ...] = ()
+        with contextlib.suppress(OSError, RuntimeError):
+            cfg_path = Path(config_dir).expanduser().resolve()
+            if cfg_path.is_dir():
+                sym_guards = _symlinked_config_guards(cfg_path)
+        if sym_guards:
+            detail = (
+                f"guarded path(s) in {cfg_path} are symlinks ({', '.join(sym_guards)}) and "
+                "cannot be locked against replacement inside bwrap"
+            )
+            reason = detail
+            if mode == "required":
+                ok = False
+                active = False
+                err = f"CC_AGY_WORKER_SANDBOX=required, but {detail}."
+            else:
+                warning = f"{detail}; bwrap stays active without --dangerously-skip-permissions."
     return {
-        "ok": backend is not None or mode == "auto",
-        "active": backend is not None,
+        "ok": ok,
+        "active": active,
         "mode": mode,
         "backend": backend,
         "launcher": launcher,
         "reason": reason or None,
         "error": err,
+        **({"warning": warning} if warning else {}),
     }
 
 

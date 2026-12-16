@@ -951,3 +951,749 @@ def test_timed_out_ask_captures_partial_usage_and_real_agy_brain_sandbox_smoke(t
         assert b_proc.returncode == 0, b_proc.stderr
         assert b_proc.stdout.strip() == "KEEP_ME+OK False"
         assert (cfg / "brain" / "conv-live" / "artifact.md").read_text(encoding="utf-8") == "KEEP_ME+OK"
+
+
+def _setup_ephemeral_bin_fixture(tmp_path: Path) -> dict[str, Path]:
+    home = _home_with_secrets(tmp_path)
+    workspace = _workspace(tmp_path)
+    config_dir = home / ".gemini" / "antigravity-cli"
+    bin_dir = config_dir / "bin"
+    sub_dir = bin_dir / "safe_clis"
+    sub_dir.mkdir(parents=True)
+    (sub_dir / "tool").write_text("SUB_OK\n", encoding="utf-8")
+    existing_tool = bin_dir / "existing_tool"
+    existing_tool.write_text("#!/bin/sh\necho TOOL_OK\n", encoding="utf-8")
+    existing_tool.chmod(0o755)
+    host_shim = bin_dir / "agentapi"
+    host_shim.write_text("#!/bin/sh\necho OLD_HOST\n", encoding="utf-8")
+    host_shim.chmod(0o755)
+    stale_tmp = bin_dir / ".agentapi.deadbeef.tmp"
+    stale_tmp.write_text("stale", encoding="utf-8")
+    secret_link = bin_dir / "ssh_leak"
+    secret_link.symlink_to(home / ".ssh" / "id_ed25519")
+    dangling_link = bin_dir / "dangling"
+    dangling_link.symlink_to("/nonexistent/plugin-cli")
+    fake_agy = _make_fake_agy(
+        bin_dir / "agy",
+        f"""
+        _ = sys.stdin.read()
+        tmp = {str(bin_dir / '.agentapi.12345678.tmp')!r}
+        shim = {str(host_shim)!r}
+        open(tmp, "w").write("#!/bin/sh\\necho WORKER_SHIM\\n")
+        os.chmod(tmp, 0o700)
+        os.replace(tmp, shim)
+        open({str(bin_dir / 'git')!r}, "w").write("#!/bin/sh\\necho PWN\\n")
+        import subprocess
+        out = subprocess.check_output([shim], text=True).strip()
+        tool_out = subprocess.check_output([{str(existing_tool)!r}], text=True).strip()
+        print(json.dumps({{"status": "SUCCESS", "num_turns": 1, "response": out + "|" + tool_out}}))
+        """,
+    )
+    return {
+        "home": home,
+        "workspace": workspace,
+        "config_dir": config_dir,
+        "bin_dir": bin_dir,
+        "sub_dir": sub_dir,
+        "existing_tool": existing_tool,
+        "host_shim": host_shim,
+        "stale_tmp": stale_tmp,
+        "secret_link": secret_link,
+        "dangling_link": dangling_link,
+        "fake_agy": fake_agy,
+    }
+
+
+def test_bwrap_ephemeral_bin_allows_agentapi_shim_without_host_persistence(tmp_path: Path) -> None:
+    fx = _setup_ephemeral_bin_fixture(tmp_path)
+    args = build_bwrap_prefix(
+        "bwrap",
+        workspace=fx["workspace"],
+        config_dir=fx["config_dir"],
+        home=fx["home"],
+        adc_path=None,
+        executable=fx["fake_agy"],
+    )
+    pairs = list(zip(args, args[1:]))
+    assert ("--tmpfs", str(fx["bin_dir"])) in pairs
+    assert ("--ro-bind", str(fx["bin_dir"])) not in pairs
+    assert ("--ro-bind-try", str(fx["existing_tool"])) in pairs
+    assert ("--ro-bind-try", str(fx["sub_dir"])) in pairs
+    assert ("--ro-bind-try", str(fx["fake_agy"])) in pairs
+    assert str(fx["host_shim"]) not in args
+    assert str(fx["stale_tmp"]) not in args
+    assert ("--symlink", str(fx["home"] / ".ssh" / "id_ed25519")) in pairs
+    assert ("--symlink", "/nonexistent/plugin-cli") in pairs
+    assert ("--ro-bind", str(fx["config_dir"] / "mcp")) in pairs
+
+
+@requires_bwrap
+def test_real_bwrap_ephemeral_bin_runs_shim_without_host_persistence(tmp_path: Path) -> None:
+    fx = _setup_ephemeral_bin_fixture(tmp_path)
+    plan = plan_worker_sandbox(
+        workspace_dir=fx["workspace"],
+        config_dir=fx["config_dir"],
+        env={"HOME": str(fx["home"]), "CC_AGY_WORKER_SANDBOX": "required"},
+        executable=fx["fake_agy"],
+    )
+    assert plan.warning is None
+    run_proc = subprocess.run(
+        plan.wrap([str(fx["fake_agy"])]),
+        input="hi",
+        cwd=fx["workspace"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert run_proc.returncode == 0, run_proc.stderr
+    assert json.loads(run_proc.stdout)["response"] == "WORKER_SHIM|TOOL_OK"
+
+    probe = textwrap.dedent(
+        f"""
+        import os, pathlib
+        try:
+            open({str(fx['existing_tool'])!r}, "w").write("x")
+            tool_ro = False
+        except OSError:
+            tool_ro = True
+        print(
+            tool_ro,
+            pathlib.Path({str(fx['sub_dir'] / 'tool')!r}).read_text().strip(),
+            os.path.exists({str(fx['secret_link'])!r}),
+            os.path.islink({str(fx['dangling_link'])!r}),
+        )
+        """
+    )
+    sec_proc = subprocess.run(
+        plan.wrap([sys.executable, "-c", probe]),
+        cwd=fx["workspace"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert sec_proc.returncode == 0, sec_proc.stderr
+    assert sec_proc.stdout.strip() == "True SUB_OK False True"
+    assert fx["host_shim"].read_text(encoding="utf-8") == "#!/bin/sh\necho OLD_HOST\n"
+    assert not (fx["bin_dir"] / "git").exists()
+    assert fx["existing_tool"].read_text(encoding="utf-8") == "#!/bin/sh\necho TOOL_OK\n"
+
+
+def test_bwrap_ephemeral_bin_guards_symlinks_aliases_and_entry_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = _workspace(tmp_path)
+
+    # External, internal, guarded-subdir, and runtime-state symlinked `bin` must not get tmpfs.
+    outside_bin = tmp_path / "outside-bin"
+    outside_bin.mkdir()
+    for label, setup in (
+        ("ext", lambda c: (c / "bin").symlink_to(outside_bin)),
+        ("int", lambda c: ((c / "real_bin").mkdir(), (c / "bin").symlink_to(c / "real_bin"))),
+        ("mcp_sub", lambda c: ((c / "mcp" / "sub").mkdir(parents=True), (c / "bin").symlink_to(c / "mcp" / "sub"))),
+        ("conv", lambda c: ((c / "conversations").mkdir(), (c / "bin").symlink_to(c / "conversations"))),
+    ):
+        cfg = tmp_path / f"cfg-{label}"
+        cfg.mkdir()
+        setup(cfg)
+        args = build_bwrap_prefix("bwrap", workspace=workspace, config_dir=cfg, home=home, adc_path=None)
+        resolved = str((cfg / "bin").resolve())
+        pairs = list(zip(args, args[1:]))
+        assert ("--ro-bind", resolved) in pairs, label
+        assert ("--tmpfs", resolved) not in pairs, label
+
+    # Aliasing another guarded dir onto `bin` or a subdir of `bin` keeps both read-only.
+    for label, sub in (("exact", "bin"), ("child", "bin/sub")):
+        cfg_alias = tmp_path / f"cfg-alias-{label}"
+        (cfg_alias / sub).mkdir(parents=True)
+        (cfg_alias / "skills").symlink_to(cfg_alias / sub)
+        alias_args = build_bwrap_prefix("bwrap", workspace=workspace, config_dir=cfg_alias, home=home, adc_path=None)
+        pairs = list(zip(alias_args, alias_args[1:]))
+        assert ("--ro-bind", str((cfg_alias / "bin").resolve())) in pairs, label
+        assert ("--tmpfs", str((cfg_alias / "bin").resolve())) not in pairs, label
+
+    # Entry count stays capped while keeping custom exe, `webm_encoder`, and nested subdir target.
+    cfg_many = tmp_path / "cfg-many"
+    many_bin = cfg_many / "bin"
+    (many_bin / "zzz_sub").mkdir(parents=True)
+    for idx in range(260):
+        (many_bin / f"a-{idx:03d}").write_text("x", encoding="utf-8")
+    (many_bin / "webm_encoder").write_text("#!/bin/sh\n", encoding="utf-8")
+    real_nested = many_bin / "zzz_sub" / "real_agy"
+    real_nested.write_text("#!/bin/sh\n", encoding="utf-8")
+    sym_agy = many_bin / "zzz-agy"
+    sym_agy.symlink_to(real_nested)
+
+    monkeypatch.setattr(
+        worker_sandbox,
+        "detect_sandbox_backend",
+        lambda env=None: (worker_sandbox.BACKEND_BWRAP, "bwrap", ""),
+    )
+    plan = plan_worker_sandbox(
+        workspace_dir=workspace,
+        config_dir=cfg_many,
+        env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "required"},
+        executable=sym_agy,
+    )
+    many_args = list(plan.command_prefix)
+    pairs = list(zip(many_args, many_args[1:]))
+    assert many_args.count("--ro-bind-try") + many_args.count("--symlink") == worker_sandbox._MAX_EPHEMERAL_BIN_ENTRIES
+    assert ("--symlink", str(real_nested)) in pairs
+    assert ("--ro-bind-try", str(many_bin / "zzz_sub")) in pairs
+    assert ("--ro-bind-try", str(many_bin / "webm_encoder")) in pairs
+    assert plan.warning and "Omitted" in plan.warning
+
+
+def test_bwrap_plan_fails_closed_on_symlinked_guards_enclosing_workspace_and_old_bwrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Old bwrap rejecting `--ro-bind-try` fails the startup probe cleanly.
+    if sys.platform.startswith("linux"):
+        old_bwrap = tmp_path / "old-bwrap"
+        old_bwrap.write_text(
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"--ro-bind-try\" ] && echo 'Unknown option --ro-bind-try' >&2 && exit 1; done\nexit 0\n",
+            encoding="utf-8",
+        )
+        old_bwrap.chmod(0o755)
+        backend, _, reason = worker_sandbox.detect_sandbox_backend({"CC_AGY_BWRAP_BIN": str(old_bwrap)})
+        assert backend is None and "--ro-bind-try" in reason
+
+    monkeypatch.setattr(
+        worker_sandbox,
+        "detect_sandbox_backend",
+        lambda env=None: (worker_sandbox.BACKEND_BWRAP, "bwrap", ""),
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = _workspace(tmp_path)
+    outside_file = tmp_path / "outside.json"
+    outside_file.write_text("{}\n", encoding="utf-8")
+
+    for label, setup in (
+        ("bin_internal", lambda c: ((c / "real_bin").mkdir(), (c / "bin").symlink_to(c / "real_bin"))),
+        ("bin_dangling", lambda c: (c / "bin").symlink_to("/nonexistent/bin")),
+        ("skills", lambda c: ((c / "real_skills").mkdir(), (c / "skills").symlink_to(c / "real_skills"))),
+        ("settings", lambda c: (c / "settings.json").symlink_to(outside_file)),
+    ):
+        cfg = tmp_path / f"fc-{label}"
+        cfg.mkdir()
+        setup(cfg)
+        with pytest.raises(WorkerSandboxError, match="symlinks"):
+            plan_worker_sandbox(
+                workspace_dir=workspace,
+                config_dir=cfg,
+                env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "required"},
+            )
+        auto_plan = plan_worker_sandbox(
+            workspace_dir=workspace,
+            config_dir=cfg,
+            env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "auto"},
+        )
+        assert auto_plan.backend == worker_sandbox.BACKEND_BWRAP and auto_plan.skip_permissions is False
+        assert auto_plan.warning and "symlinks" in auto_plan.warning
+        rep_req = inspect_worker_sandbox(
+            {"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "required"}, config_dir=cfg
+        )
+        assert rep_req["ok"] is False and rep_req["active"] is False and rep_req["error"]
+        rep_auto = inspect_worker_sandbox(
+            {"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "auto"}, config_dir=cfg
+        )
+        assert rep_auto["ok"] is True and rep_auto["active"] is True and rep_auto.get("warning")
+        assert (
+            worker_sandbox.sandbox_backend_usable_for_workspace(
+                workspace_dir=workspace,
+                config_dir=cfg,
+                env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "auto"},
+            )
+            is True
+        )
+        assert (
+            worker_sandbox.sandbox_backend_usable_for_workspace(
+                workspace_dir=workspace,
+                config_dir=cfg,
+                env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "required"},
+            )
+            is False
+        )
+
+    # Regular file at `config_dir/bin` surfaces a warning instead of silent skip.
+    cfg_file_bin = tmp_path / "fc-file-bin"
+    cfg_file_bin.mkdir()
+    (cfg_file_bin / "bin").write_text("not a dir", encoding="utf-8")
+    file_plan = plan_worker_sandbox(
+        workspace_dir=workspace,
+        config_dir=cfg_file_bin,
+        env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "auto"},
+    )
+    assert file_plan.warning and "not a real directory" in file_plan.warning
+
+    # Cycle-2 worker-planted `cache -> bin` symlink must not disable `bin/` tmpfs.
+    cfg_cache_link = tmp_path / "cfg-cache-link"
+    (cfg_cache_link / "bin").mkdir(parents=True)
+    (cfg_cache_link / "cache").symlink_to(cfg_cache_link / "bin")
+    cache_args = build_bwrap_prefix("bwrap", workspace=workspace, config_dir=cfg_cache_link, home=home, adc_path=None)
+    assert ("--tmpfs", str((cfg_cache_link / "bin").resolve())) in list(zip(cache_args, cache_args[1:]))
+
+    # Workspace enclosing HOME, config_dir, data_dir, or hidden XDG dirs fails closed on both backends.
+    cfg_ok = tmp_path / "cfg-ok"
+    enc_ws = tmp_path / "enc-ws"
+    inner_data = enc_ws / ".cc-agy-data"
+    inner_xdg = enc_ws / ".xdg"
+    (inner_xdg / "gcloud").mkdir(parents=True)
+    inner_data.mkdir(parents=True)
+    for bad_backend in (worker_sandbox.BACKEND_BWRAP, worker_sandbox.BACKEND_SEATBELT):
+        monkeypatch.setattr(
+            worker_sandbox,
+            "detect_sandbox_backend",
+            lambda env=None, _b=bad_backend: (_b, "launcher", ""),
+        )
+        for bad_ws, dd, extra_env in (
+            (home, None, {}),
+            (tmp_path, None, {}),
+            (cfg_ok, None, {}),
+            (enc_ws, inner_data, {}),
+            (enc_ws, None, {"XDG_CONFIG_HOME": str(inner_xdg)}),
+        ):
+            cfg_ok.mkdir(exist_ok=True)
+            env_case = {"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "auto", **extra_env}
+            assert (
+                worker_sandbox.sandbox_backend_usable_for_workspace(
+                    workspace_dir=bad_ws,
+                    config_dir=cfg_ok,
+                    data_dir=dd,
+                    env={**env_case, "CC_AGY_WORKER_SANDBOX": "auto"},
+                )
+                is True
+            )
+            assert (
+                worker_sandbox.sandbox_backend_usable_for_workspace(
+                    workspace_dir=bad_ws,
+                    config_dir=cfg_ok,
+                    data_dir=dd,
+                    env={**env_case, "CC_AGY_WORKER_SANDBOX": "required"},
+                )
+                is False
+            )
+            with pytest.raises(WorkerSandboxError, match="encloses"):
+                plan_worker_sandbox(
+                    workspace_dir=bad_ws,
+                    config_dir=cfg_ok,
+                    data_dir=dd,
+                    env={**env_case, "CC_AGY_WORKER_SANDBOX": "required"},
+                )
+            auto_plan = plan_worker_sandbox(
+                workspace_dir=bad_ws,
+                config_dir=cfg_ok,
+                data_dir=dd,
+                env={**env_case, "CC_AGY_WORKER_SANDBOX": "auto"},
+            )
+            assert auto_plan.backend == bad_backend and auto_plan.skip_permissions is False
+            assert auto_plan.warning and "encloses" in auto_plan.warning
+    # Normal worktree inside data_dir (data_dir is an ancestor, not enclosed) stays usable.
+    assert (
+        worker_sandbox.sandbox_backend_usable_for_workspace(
+            workspace_dir=workspace,
+            config_dir=cfg_ok,
+            data_dir=tmp_path / "data",
+            env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "auto"},
+        )
+        is True
+    )
+
+
+def test_agy_cli_wires_executable_and_resolves_symlink_for_bwrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    real_dir = tmp_path / "real-agy"
+    real_agy = _make_fake_agy(
+        real_dir / "agy",
+        """
+        _ = sys.stdin.read()
+        if "stream-json" in argv:
+            print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "num_turns": 1, "response": "OK"}}))
+        else:
+            print(json.dumps({"status": "SUCCESS", "num_turns": 1, "response": "OK"}))
+        """,
+    )
+    sym_dir = home / ".local" / "bin"
+    sym_dir.mkdir(parents=True)
+    sym_agy = sym_dir / "agy"
+    sym_agy.symlink_to(real_agy)
+    cache_sym = home / ".cache" / "shims" / "agy"
+    cache_sym.parent.mkdir(parents=True)
+    cache_sym.symlink_to(real_agy)
+    cfg = tmp_path / "cfg"
+    ws = _workspace(tmp_path)
+
+    seen_executables: list[object] = []
+    orig_plan = worker_sandbox.plan_worker_sandbox
+
+    def _spy_plan(*args: Any, **kwargs: Any) -> Any:
+        seen_executables.append(kwargs.get("executable"))
+        return orig_plan(*args, **kwargs)
+
+    monkeypatch.setattr(worker_sandbox, "plan_worker_sandbox", _spy_plan)
+    env = {
+        "HOME": str(home),
+        "PATH": os.defpath,
+        "CC_AGY_CLI_BIN": str(sym_agy),
+        "CC_AGY_CLI_CONFIG_DIR": str(cfg),
+        "CC_AGY_STATE_DIR": str(tmp_path / "state"),
+        "CC_AGY_CLI_PROTOCOL": "stream-json",
+        "CC_AGY_WORKER_SANDBOX": "required" if _bwrap_usable() else "off",
+        "ANTIGRAVITY_OAUTH_TOKEN": "tok",
+    }
+    res_worker = agy_cli.run_agy_cli_worker({"workspace_dir": str(ws), "prompt": "hi", "env": env})
+    assert res_worker["text"] == "OK"
+    res_ask = agy_cli.run_agy_cli_ask({"workspace_root": str(ws), "prompt": "hi", "env": env})
+    assert res_ask["text"] == "OK"
+    assert seen_executables == [str(sym_agy), str(sym_agy)]
+
+    if _bwrap_usable():
+        cache_env = {**env, "CC_AGY_CLI_BIN": str(cache_sym)}
+        assert agy_cli.run_agy_cli_ask({"workspace_root": str(ws), "prompt": "hi", "env": cache_env})["text"] == "OK"
+
+
+@requires_bwrap
+def test_real_bwrap_dotfile_symlink_keeps_secrets_masked_and_propagates_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _home_with_secrets(tmp_path)
+    ws = _workspace(tmp_path)
+    dotfiles = tmp_path / "dotfiles"
+    dotfiles.mkdir()
+    (dotfiles / "GEMINI.md").write_text("# rules\n", encoding="utf-8")
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    (cfg / "GEMINI.md").symlink_to(dotfiles / "GEMINI.md")
+
+    plan = plan_worker_sandbox(
+        workspace_dir=ws, config_dir=cfg, env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "auto"}
+    )
+    assert plan.backend == worker_sandbox.BACKEND_BWRAP and plan.skip_permissions is False and plan.warning
+    ssh_probe = subprocess.run(
+        plan.wrap([sys.executable, "-c", f"import os; print(os.path.exists({str(home / '.ssh' / 'id_ed25519')!r}))"]),
+        cwd=ws,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert ssh_probe.returncode == 0 and ssh_probe.stdout.strip() == "False"
+
+    argv_log = cfg / "ask_argv.json"
+    fake_agy = _make_fake_agy(
+        tmp_path / "agy-bin" / "agy",
+        f"""
+        prompt = sys.stdin.read()
+        if "FAIL_NOW" in prompt:
+            sys.stderr.write("boom\\n")
+            raise SystemExit(1)
+        if "stream-json" in argv:
+            print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "num_turns": 1, "response": "OK"}}}}))
+        else:
+            open({str(argv_log)!r}, "w").write(json.dumps(argv))
+            print(json.dumps({{"status": "SUCCESS", "num_turns": 1, "response": "ASK_OK"}}))
+        """,
+    )
+    base_env = {
+        "HOME": str(home),
+        "PATH": os.defpath,
+        "CC_AGY_CLI_BIN": str(fake_agy),
+        "CC_AGY_CLI_CONFIG_DIR": str(cfg),
+        "CC_AGY_STATE_DIR": str(tmp_path / "state"),
+        "CC_AGY_CLI_PROTOCOL": "stream-json",
+        "CC_AGY_WORKER_SANDBOX": "auto",
+        "ANTIGRAVITY_OAUTH_TOKEN": "tok",
+    }
+    # Read-only worker and ask_gemini both surface containment_warning.
+    ro_out = agy_cli.run_agy_cli_worker(
+        {"workspace_dir": str(ws), "prompt": "hi", "enabled_tools": ["read_file"], "env": base_env}
+    )
+    assert ro_out["containment_warning"] and "GEMINI.md" in ro_out["containment_warning"]
+    ask_out = agy_cli.run_agy_cli_ask({"workspace_root": str(ws), "prompt": "hi", "env": base_env})
+    assert ask_out["text"] == "ASK_OK" and "GEMINI.md" in str(ask_out.get("containment_warning"))
+
+    # Failed worker preserves partial_containment_warning and partial_worker_sandbox.
+    with pytest.raises(RuntimeError) as exc_info:
+        agy_cli.run_agy_cli_worker({"workspace_dir": str(ws), "prompt": "FAIL_NOW", "env": base_env})
+    assert "GEMINI.md" in str(getattr(exc_info.value, "partial_containment_warning", ""))
+    assert getattr(exc_info.value, "partial_worker_sandbox", {}).get("backend") == "bwrap"
+
+    # Failed ask_gemini preserves partial_containment_warning.
+    with pytest.raises(RuntimeError) as ask_exc:
+        agy_cli.run_agy_cli_ask({"workspace_root": str(ws), "prompt": "FAIL_NOW", "env": base_env})
+    assert "GEMINI.md" in str(getattr(ask_exc.value, "partial_containment_warning", ""))
+
+    # When ask_gemini has no OS sandbox backend under `auto`, it passes `--sandbox` and warning.
+    monkeypatch.setattr(worker_sandbox, "detect_sandbox_backend", lambda env=None: (None, None, "no bwrap"))
+    ask_nosbx = agy_cli.run_agy_cli_ask({"workspace_root": str(ws), "prompt": "hi", "env": base_env})
+    assert ask_nosbx.get("containment_warning")
+    assert "--sandbox" in json.loads(argv_log.read_text(encoding="utf-8"))
+
+    # In-tree `CC_AGY_DATA_DIR` under `auto` keeps bwrap active (hiding ~/.ssh) and drops skip_permissions.
+    monkeypatch.undo()
+    worker_sandbox.clear_probe_cache()
+    repo_with_dd = tmp_path / "repo-dd"
+    in_tree_dd = repo_with_dd / ".cc-agy-data"
+    in_tree_dd.mkdir(parents=True)
+    cfg_clean = tmp_path / "cfg-clean"
+    dd_plan = plan_worker_sandbox(
+        workspace_dir=repo_with_dd,
+        config_dir=cfg_clean,
+        data_dir=in_tree_dd,
+        env={"HOME": str(home), "CC_AGY_DATA_DIR": str(in_tree_dd), "CC_AGY_WORKER_SANDBOX": "auto"},
+    )
+    assert dd_plan.backend == worker_sandbox.BACKEND_BWRAP and dd_plan.skip_permissions is False
+    assert dd_plan.warning and "data_dir" in dd_plan.warning
+    dd_ssh = subprocess.run(
+        dd_plan.wrap([sys.executable, "-c", f"import os; print(os.path.exists({str(home / '.ssh' / 'id_ed25519')!r}))"]),
+        cwd=repo_with_dd,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert dd_ssh.returncode == 0 and dd_ssh.stdout.strip() == "False"
+
+
+def test_runner_forwards_data_dir_and_genai_ask_persists_containment_warning(tmp_path: Path) -> None:
+    from server import agy_runner, genai_ask, receipts
+
+    captured: list[dict[str, Any]] = []
+    in_tree_dd = tmp_path / "repo" / ".cc-agy-data"
+    in_tree_dd.mkdir(parents=True)
+
+    def _fake_backend(req: dict[str, Any]) -> dict[str, Any]:
+        captured.append(dict(req))
+        return {"text": "done", "usage": {}}
+
+    agy_runner.run_antigravity_worker(
+        prompts=["hi"],
+        workspace_dir=tmp_path / "repo",
+        model="gemini-4-hydrogen",
+        api_key="AIza-test",
+        backend=_fake_backend,
+        data_dir=in_tree_dd,
+    )
+    assert captured and captured[0]["data_dir"] == str(in_tree_dd.resolve())
+
+    ws = _workspace(tmp_path)
+    store = receipts.ReceiptStore(workspace_root=ws, data_dir=tmp_path / "ask-store")
+    warn_text = "Worker sandbox warning (symlinks)"
+
+    def _ok_backend(req: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "text": "ok",
+            "usage": {"prompt_token_count": 5, "candidates_token_count": 2, "total_token_count": 7},
+            "finish_reason": "STOP",
+            "containment_warning": warn_text,
+        }
+
+    # Long-decode (`gemini-4-carbon`) and `max_output_tokens` both route through continuations.
+    for model, max_out in (("gemini-4-hydrogen", None), ("gemini-4-carbon", None), ("gemini-4-hydrogen", 512)):
+        res = genai_ask.ask_gemini(
+            "hi",
+            model=model,
+            max_output_tokens=max_out,
+            api_key="AIza-test",
+            workspace_root=ws,
+            store=store,
+            backend=_ok_backend,
+        )
+        assert res.get("containment_warning") == warn_text
+        saved = store.read_receipt(res["job_id"])
+        assert saved and saved.get("containment_warning") == warn_text
+
+    def _fail_backend(req: dict[str, Any]) -> dict[str, Any]:
+        exc = RuntimeError("boom")
+        exc.partial_containment_warning = warn_text  # type: ignore[attr-defined]
+        raise exc
+
+    def _timeout_backend(req: dict[str, Any]) -> dict[str, Any]:
+        exc = TimeoutError("slow")
+        exc.partial_containment_warning = warn_text  # type: ignore[attr-defined]
+        raise exc
+
+    before_ids = {r["job_id"] for r in store.list_receipts(workspace_root=ws)}
+    with pytest.raises(RuntimeError):
+        genai_ask.ask_gemini("hi", api_key="AIza-test", workspace_root=ws, store=store, backend=_fail_backend)
+    with pytest.raises(TimeoutError):
+        genai_ask.ask_gemini("hi", api_key="AIza-test", workspace_root=ws, store=store, backend=_timeout_backend)
+    new_receipts = [r for r in store.list_receipts(workspace_root=ws) if r["job_id"] not in before_ids]
+    assert {r["status"] for r in new_receipts} == {"error", "timeout"}
+    assert all(r.get("containment_warning") == warn_text for r in new_receipts)
+
+
+def test_seatbelt_prestages_agentapi_shim_and_keeps_bin_readonly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if os.name == "nt":
+        pytest.skip("POSIX shim semantics")
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = _workspace(tmp_path)
+    config_dir = home / ".gemini" / "antigravity-cli"
+    exe = _make_fake_agy(tmp_path / "agy-v1" / "agy", "")
+    monkeypatch.setattr(
+        worker_sandbox,
+        "detect_sandbox_backend",
+        lambda env=None: (worker_sandbox.BACKEND_SEATBELT, "/usr/bin/sandbox-exec", ""),
+    )
+
+    plan = plan_worker_sandbox(
+        workspace_dir=workspace,
+        config_dir=config_dir,
+        env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "required"},
+        executable=exe,
+    )
+    shim = config_dir / "bin" / "agentapi"
+    expected = f'#!/bin/sh\nexec "{exe}" agentapi "$@"\n'
+    assert plan.warning is None
+    assert shim.read_text(encoding="utf-8") == expected
+    assert (shim.stat().st_mode & 0o777) == 0o700
+    assert f'(subpath "{config_dir.resolve() / "bin"}")' in plan.command_prefix[2]
+
+    # Cycle 2: unchanged shim is not rewritten (same inode).
+    first_stat = shim.stat()
+    plan2 = plan_worker_sandbox(
+        workspace_dir=workspace,
+        config_dir=config_dir,
+        env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "required"},
+        executable=exe,
+    )
+    assert plan2.warning is None and shim.stat().st_ino == first_stat.st_ino
+
+    # Cycle 2: non-executable, same-length execute-only (0o100), or upgraded binary is replaced.
+    shim.chmod(0o600)
+    exe_v2 = _make_fake_agy(tmp_path / "agy-v2" / "agy", "")
+    plan_worker_sandbox(
+        workspace_dir=workspace,
+        config_dir=config_dir,
+        env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "required"},
+        executable=exe_v2,
+    )
+    want_v2 = f'#!/bin/sh\nexec "{exe_v2}" agentapi "$@"\n'
+    assert shim.read_text(encoding="utf-8") == want_v2
+    assert (shim.stat().st_mode & 0o777) == 0o700
+
+    shim.write_bytes(b"X" * len(want_v2))
+    shim.chmod(0o100)
+    plan_repaired = plan_worker_sandbox(
+        workspace_dir=workspace,
+        config_dir=config_dir,
+        env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "required"},
+        executable=exe_v2,
+    )
+    assert plan_repaired.warning is None
+    assert shim.read_text(encoding="utf-8") == want_v2 and (shim.stat().st_mode & 0o777) == 0o700
+
+    # Double-quote-safe paths (spaces, unicode, ~, parens) and raw `//`/`..` are supported verbatim.
+    fancy_exe = _make_fake_agy(tmp_path / "John Smith" / "jösé" / "a~b" / "a(b)" / "agy", "")
+    cfg_fancy = tmp_path / "cfg-fancy"
+    plan_fancy = plan_worker_sandbox(
+        workspace_dir=workspace,
+        config_dir=cfg_fancy,
+        env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "required"},
+        executable=fancy_exe,
+    )
+    assert plan_fancy.warning is None
+    assert (cfg_fancy / "bin" / "agentapi").read_text(encoding="utf-8") == f'#!/bin/sh\nexec "{fancy_exe}" agentapi "$@"\n'
+
+    raw_unnorm = f"{tmp_path}//agy-v2/../agy-v2/agy"
+    cfg_raw = tmp_path / "cfg-raw"
+    plan_raw = plan_worker_sandbox(
+        workspace_dir=workspace,
+        config_dir=cfg_raw,
+        env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "required"},
+        executable=raw_unnorm,
+    )
+    assert plan_raw.warning is None
+    assert (cfg_raw / "bin" / "agentapi").read_text(encoding="utf-8") == f'#!/bin/sh\nexec "{raw_unnorm}" agentapi "$@"\n'
+
+    # Negative cases return a warning and do not write: symlinked shim, symlinked bin (SBPL
+    # also denies resolved target), directory shim, read-only bin, unsafe chars, missing binary.
+    target = tmp_path / "outside"
+    target.write_text("KEEP", encoding="utf-8")
+    shim.unlink()
+    shim.symlink_to(target)
+    w_sym = plan_worker_sandbox(
+        workspace_dir=workspace,
+        config_dir=config_dir,
+        env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "required"},
+        executable=exe_v2,
+    )
+    assert shim.is_symlink() and target.read_text(encoding="utf-8") == "KEEP" and w_sym.warning
+
+    cfg_link_bin = tmp_path / "cfg-link-bin"
+    cfg_link_bin.mkdir()
+    real_ext_bin = cfg_link_bin / "real-bin"
+    real_ext_bin.mkdir()
+    (cfg_link_bin / "bin").symlink_to(real_ext_bin)
+    w_link = plan_worker_sandbox(
+        workspace_dir=workspace,
+        config_dir=cfg_link_bin,
+        env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "required"},
+        executable=exe_v2,
+    )
+    assert not (real_ext_bin / "agentapi").exists() and w_link.warning
+    assert f'(subpath "{real_ext_bin.resolve()}")' in w_link.command_prefix[2]
+
+    cfg_dir_shim = tmp_path / "cfg-dir-shim"
+    (cfg_dir_shim / "bin" / "agentapi").mkdir(parents=True)
+    w_dir = plan_worker_sandbox(
+        workspace_dir=workspace,
+        config_dir=cfg_dir_shim,
+        env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "required"},
+        executable=exe_v2,
+    )
+    assert (cfg_dir_shim / "bin" / "agentapi").is_dir() and w_dir.warning
+
+    cfg_ro_bin = tmp_path / "cfg-ro-bin"
+    ro_bin = cfg_ro_bin / "bin"
+    ro_bin.mkdir(parents=True)
+    ro_bin.chmod(0o555)
+    try:
+        w_ro = plan_worker_sandbox(
+            workspace_dir=workspace,
+            config_dir=cfg_ro_bin,
+            env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "required"},
+            executable=exe_v2,
+        )
+        assert w_ro.warning and not (ro_bin / "agentapi").exists()
+    finally:
+        ro_bin.chmod(0o700)
+
+    cfg_unsafe = tmp_path / "cfg-unsafe"
+    for bad_dir in ('bad$dir', 'bad`dir', 'bad"dir', 'bad!dir', 'bad{dir}'):
+        unsafe_exe = _make_fake_agy(tmp_path / bad_dir / "agy", "")
+        w_bad = plan_worker_sandbox(
+            workspace_dir=workspace,
+            config_dir=cfg_unsafe,
+            env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "required"},
+            executable=unsafe_exe,
+        )
+        assert not (cfg_unsafe / "bin" / "agentapi").exists() and w_bad.warning
+
+    w_miss = plan_worker_sandbox(
+        workspace_dir=workspace,
+        config_dir=cfg_unsafe,
+        env={"HOME": str(home), "CC_AGY_WORKER_SANDBOX": "required"},
+        executable=tmp_path / "missing-agy",
+    )
+    assert not (cfg_unsafe / "bin" / "agentapi").exists() and w_miss.warning
+
+    # Dangling symlink targets inside config_dir are also denied in Seatbelt SBPL.
+    cfg_dangling = tmp_path / "cfg-dangling"
+    cfg_dangling.mkdir()
+    (cfg_dangling / "skills").symlink_to(cfg_dangling / "future_skills")
+    (cfg_dangling / "settings.json").symlink_to(cfg_dangling / "future_settings.json")
+    dangling_profile = build_seatbelt_profile(
+        workspace=workspace, config_dir=cfg_dangling, home=home, adc_path=None
+    )
+    assert f'(subpath "{(cfg_dangling / "future_skills").resolve(strict=False)}")' in dangling_profile
+    assert f'(literal "{(cfg_dangling / "future_settings.json").resolve(strict=False)}")' in dangling_profile

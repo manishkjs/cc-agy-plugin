@@ -473,9 +473,13 @@ def run_doctor(
                 agy_cli_info["adc_seat_error"] = ent_check["adc_seat_error"]
             from server.worker_sandbox import inspect_worker_sandbox
 
-            agy_cli_info["worker_sandbox"] = inspect_worker_sandbox(active_env)
+            agy_cli_info["worker_sandbox"] = inspect_worker_sandbox(
+                active_env, config_dir=ent_check.get("config_dir")
+            )
             if agy_cli_info["worker_sandbox"]["error"]:
                 issues.append(str(agy_cli_info["worker_sandbox"]["error"]))
+            if agy_cli_info["worker_sandbox"].get("warning"):
+                warnings.append(str(agy_cli_info["worker_sandbox"]["warning"]))
             from server.bifrost_policy import inspect_bifrost_policy
 
             bifrost_agy_policy = inspect_bifrost_policy(active_env, live=probe_oidc)

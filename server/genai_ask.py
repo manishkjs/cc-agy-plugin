@@ -1717,6 +1717,7 @@ def _run_ask_with_continuations(
     segments = 0
     budget_retry_done = False
     resumed_conversation = False
+    containment_warning: str | None = None
 
     while True:
         segments += 1
@@ -1732,6 +1733,8 @@ def _run_ask_with_continuations(
 
         raw_res = backend_fn(hop_req) or {}
         resumed_conversation = resumed_conversation or bool(raw_res.get("resumed_conversation"))
+        if raw_res.get("containment_warning") and not containment_warning:
+            containment_warning = str(raw_res["containment_warning"])
         seg_text = str(raw_res.get("text") or "")
         if seg_text:
             texts.append(seg_text)
@@ -1805,6 +1808,8 @@ def _run_ask_with_continuations(
         out["search_queries"] = search_queries
     if resumed_conversation:
         out["resumed_conversation"] = True
+    if containment_warning:
+        out["containment_warning"] = containment_warning
     return out
 
 
@@ -2193,6 +2198,8 @@ def ask_gemini(
         continuations_out = int(result.get("continuations") or 0)
         if result.get("resumed_conversation"):
             extra_meta["agy_conversation_resumed"] = True
+        if result.get("containment_warning"):
+            extra_meta["containment_warning"] = str(result["containment_warning"])
         finish_reason_out = str(result.get("finish_reason") or "STOP")
         if "batches" in result:
             extra_meta["batches"] = result["batches"]
@@ -2218,6 +2225,9 @@ def ask_gemini(
     except (TimeoutError, asyncio.TimeoutError) as exc:
         status = "timeout"
         error_msg = f"TimeoutError: {exc}"
+        partial_warn = getattr(exc, "partial_containment_warning", None)
+        if partial_warn:
+            extra_meta["containment_warning"] = str(partial_warn)
         partial = getattr(exc, "partial_usage", None)
         if isinstance(partial, dict):
             for k in (
@@ -2232,6 +2242,9 @@ def ask_gemini(
     except Exception as exc:
         status = "error"
         error_msg = f"{type(exc).__name__}: {exc}"
+        partial_warn = getattr(exc, "partial_containment_warning", None)
+        if partial_warn:
+            extra_meta["containment_warning"] = str(partial_warn)
         partial = getattr(exc, "partial_usage", None)
         if isinstance(partial, dict):
             for k in (
@@ -2264,6 +2277,7 @@ def ask_gemini(
             **({"sources": sources_out} if sources_out else {}),
             **({"search_queries": queries_out} if queries_out else {}),
             **({"thinking_level": effective_thinking} if effective_thinking else {}),
+            **({"containment_warning": extra_meta["containment_warning"]} if extra_meta.get("containment_warning") else {}),
             "redactions_count": total_redactions,
             "continuations": continuations_out,
             "finish_reason": finish_reason_out,

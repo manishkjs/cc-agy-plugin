@@ -3564,18 +3564,21 @@ def _run_agy_cli_worker_impl(request: dict[str, Any], *, warm_pool_key: str) -> 
     read_only = _is_read_only_worker_request(request)
     mode = "plan" if read_only else "auto"
     seat = resolve_enterprise_adc_seat(env)
+    resolved_agy_path = Path(agy_bin).resolve()
     sandbox = plan_worker_sandbox(
         workspace_dir=workspace_dir,
         config_dir=agy_cli_config_dir(env),
         env=env,
         adc_path=seat["adc_path"] if seat["active"] else None,
-        readonly_paths=(Path(agy_bin).resolve().parent,),
+        readonly_paths=(resolved_agy_path.parent,),
         read_only_workspace=read_only,
         data_dir=request.get("data_dir"),
         conversation_id=conv_id,
+        executable=agy_bin,
     )
     skip_permissions = bool(not read_only and sandbox and sandbox.skip_permissions)
     sandbox_prefix = sandbox.command_prefix if sandbox else ()
+    launch_agy_bin = str(resolved_agy_path) if (sandbox and sandbox.backend == "bwrap") else agy_bin
     use_agy_sandbox = bool(not sandbox_prefix and sandbox is not None and sandbox.mode != "off")
     progress_path = request.get("progress_path")
     host_ws_root = request.get("host_workspace_root")
@@ -3702,7 +3705,7 @@ def _run_agy_cli_worker_impl(request: dict[str, Any], *, warm_pool_key: str) -> 
 
             bifrost_strict = resolve_bifrost_policy_config(env) is not None
             return run_agy_acp_turn(
-                agy_bin=agy_bin,
+                agy_bin=launch_agy_bin,
                 prompt_text=prompt_text,
                 cwd=workspace_dir,
                 model=turn_model,
@@ -3731,7 +3734,7 @@ def _run_agy_cli_worker_impl(request: dict[str, Any], *, warm_pool_key: str) -> 
                 ),
             )
         return _run_stream_json_turn(
-            agy_bin=agy_bin,
+            agy_bin=launch_agy_bin,
             prompt_text=prompt_text,
             cwd=workspace_dir,
             model=turn_model,
@@ -3873,6 +3876,10 @@ def _run_agy_cli_worker_impl(request: dict[str, Any], *, warm_pool_key: str) -> 
             exc.partial_tool_calls = all_tool_calls  # type: ignore[attr-defined]
             exc.partial_thoughts = all_thoughts  # type: ignore[attr-defined]
             exc.partial_containment = "agy_cli"  # type: ignore[attr-defined]
+            if sandbox and sandbox.warning:
+                exc.partial_containment_warning = sandbox.warning  # type: ignore[attr-defined]
+            if sandbox and (not read_only or sandbox.backend or sandbox.warning):
+                exc.partial_worker_sandbox = sandbox.summary()  # type: ignore[attr-defined]
             exc.partial_agy_conversation_id = eff_partial_conv  # type: ignore[attr-defined]
             if any(partial_cum_u.get(k, 0) > 0 for k in _USAGE_KEYS):
                 exc.partial_agy_conversation_usage = dict(partial_cum_u)  # type: ignore[attr-defined]
@@ -3920,6 +3927,10 @@ def _run_agy_cli_worker_impl(request: dict[str, Any], *, warm_pool_key: str) -> 
             exc.partial_tool_calls = all_tool_calls  # type: ignore[attr-defined]
             exc.partial_thoughts = all_thoughts  # type: ignore[attr-defined]
             exc.partial_containment = "agy_cli"  # type: ignore[attr-defined]
+            if sandbox and sandbox.warning:
+                exc.partial_containment_warning = sandbox.warning  # type: ignore[attr-defined]
+            if sandbox and (not read_only or sandbox.backend or sandbox.warning):
+                exc.partial_worker_sandbox = sandbox.summary()  # type: ignore[attr-defined]
             exc.partial_agy_conversation_id = conv_id or None  # type: ignore[attr-defined]
             if base_conv_usage is not None and any(base_conv_usage.get(k, 0) > 0 for k in _USAGE_KEYS):
                 exc.partial_agy_conversation_usage = dict(base_conv_usage)  # type: ignore[attr-defined]
@@ -3983,8 +3994,8 @@ def _run_agy_cli_worker_impl(request: dict[str, Any], *, warm_pool_key: str) -> 
         **({"prewalk": prewalk_meta} if prewalk_meta is not None else {}),
         "containment": "agy_cli",
         "settings_enforced": bool(read_only and cli_protocol == "stream-json" and supports_agy_settings_flag(agy_bin, env=env)),
-        "containment_warning": sandbox.warning if (sandbox and not read_only) else None,
-        **({"worker_sandbox": sandbox.summary()} if (sandbox and (not read_only or sandbox.backend)) else {}),
+        "containment_warning": sandbox.warning if sandbox else None,
+        **({"worker_sandbox": sandbox.summary()} if (sandbox and (not read_only or sandbox.backend or sandbox.warning)) else {}),
         "command_runs": [],
         "agy_conversation_id": conv_id or None,
         "agy_conversation_usage": dict(base_conv_usage) if base_conv_usage is not None else None,
@@ -4020,20 +4031,25 @@ def _run_json_envelope_once(
 
     Path(cwd).mkdir(parents=True, exist_ok=True)
     seat = resolve_enterprise_adc_seat(env)
+    resolved_agy_path = Path(agy_bin).resolve()
     sandbox = plan_worker_sandbox(
         workspace_dir=cwd,
         config_dir=agy_cli_config_dir(env),
         env=env,
         adc_path=seat["adc_path"] if seat["active"] else None,
-        readonly_paths=(Path(agy_bin).resolve().parent,),
+        readonly_paths=(resolved_agy_path.parent,),
         read_only_workspace=True,
         conversation_id=conversation_id,
+        executable=agy_bin,
     )
     sandbox_prefix = sandbox.command_prefix if sandbox else ()
+    use_agy_sandbox = bool(not sandbox_prefix and sandbox is not None and sandbox.mode != "off")
+    sandbox_warning = sandbox.warning if sandbox else None
+    launch_agy_bin = str(resolved_agy_path) if (sandbox and sandbox.backend == "bwrap") else agy_bin
 
     cmd: list[str] = [
         *sandbox_prefix,
-        agy_bin,
+        launch_agy_bin,
         *_custom_config_dir_args(env),
         "--output-format",
         "json",
@@ -4043,6 +4059,8 @@ def _run_json_envelope_once(
         "--print-timeout",
         print_timeout_arg,
     ]
+    if use_agy_sandbox:
+        cmd.append("--sandbox")
     settings_enforced = supports_agy_settings_flag(agy_bin, env=env)
     if settings_enforced:
         cmd.extend(["--settings", _build_ephemeral_settings_json(allow_read_file=allow_read_file)])
@@ -4174,6 +4192,8 @@ def _run_json_envelope_once(
             err.partial_usage = vertex_usage  # type: ignore[attr-defined]
         if conv_id_out:
             err.partial_agy_conversation_id = conv_id_out  # type: ignore[attr-defined]
+        if sandbox_warning:
+            err.partial_containment_warning = sandbox_warning  # type: ignore[attr-defined]
         raise err
 
     if stdout_truncated.is_set():
@@ -4189,6 +4209,7 @@ def _run_json_envelope_once(
             "parsed": None,
             "conversation_id": conv_id_out,
             "num_turns": num_turns_out,
+            **({"containment_warning": sandbox_warning} if sandbox_warning else {}),
         }
 
     status_str = str(parsed.get("status") or "").upper() if isinstance(parsed, dict) else ""
@@ -4230,6 +4251,7 @@ def _run_json_envelope_once(
             "parsed": parsed,
             "conversation_id": conv_id_out,
             "num_turns": num_turns_out,
+            **({"containment_warning": sandbox_warning} if sandbox_warning else {}),
         }
 
     text_out = ""
@@ -4252,6 +4274,7 @@ def _run_json_envelope_once(
         "parsed": parsed,
         "conversation_id": conv_id_out,
         "num_turns": num_turns_out,
+        **({"containment_warning": sandbox_warning} if sandbox_warning else {}),
     }
 
 
@@ -4735,6 +4758,8 @@ def run_agy_cli_ask(request: dict[str, Any]) -> dict[str, Any]:
             partial = dict(out["usage"])
             _merge_usage(partial, failed_attempts_usage)
             exc.partial_usage = partial  # type: ignore[attr-defined]
+            if out.get("containment_warning"):
+                exc.partial_containment_warning = str(out["containment_warning"])  # type: ignore[attr-defined]
             raise exc
 
         _note_agy_call_succeeded(env)
@@ -4776,6 +4801,7 @@ def run_agy_cli_ask(request: dict[str, Any]) -> dict[str, Any]:
             "resumed_conversation": resumed is not None,
             "settings_enforced": bool(out.get("settings_enforced")),
             "minimal_agent": effective_conv_agent,
+            **({"containment_warning": str(out["containment_warning"])} if out.get("containment_warning") else {}),
         }
     except TimeoutError as exc:
         merged_partial = convert_agy_usage_to_vertex(None)

@@ -2671,15 +2671,15 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
             if not in_place:
                 os_sandbox_active = False
                 if auth_mode == "gemini_enterprise":
-                    from server.worker_sandbox import detect_sandbox_backend, resolve_sandbox_mode
+                    from server.agy_cli import agy_cli_config_dir
+                    from server.worker_sandbox import sandbox_backend_usable_for_workspace
 
-                    try:
-                        os_sandbox_active = (
-                            resolve_sandbox_mode(os.environ) != "off"
-                            and detect_sandbox_backend(os.environ)[0] is not None
-                        )
-                    except ValueError:
-                        os_sandbox_active = False
+                    os_sandbox_active = sandbox_backend_usable_for_workspace(
+                        workspace_dir=wt_dir,
+                        config_dir=agy_cli_config_dir(os.environ),
+                        data_dir=self.store.data_dir,
+                        env=os.environ,
+                    )
                 allow_shallow = not (
                     auth_mode == "gemini_enterprise"
                     and not os_sandbox_active
@@ -2717,6 +2717,7 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
                 agy_prior_conversation_turns=agy_prior_conversation_turns,
                 register_cancel=_register_cancel_hook,
                 host_workspace_root=self.workspace_root,
+                data_dir=self.store.data_dir,
                 nm_linked=bool(worker_nm_links),
                 isolated_worktree=(not in_place),
                 turn_instructions=turn_instructions,
@@ -3798,6 +3799,8 @@ class JobManager(JobApplyMixin, JobQAMixin, JobSalvageMixin):
             worker_out["containment"] = getattr(exc, "partial_containment")
         if getattr(exc, "partial_containment_warning", None):
             worker_out["containment_warning"] = getattr(exc, "partial_containment_warning")
+        if isinstance(getattr(exc, "partial_worker_sandbox", None), dict):
+            worker_out["worker_sandbox"] = dict(getattr(exc, "partial_worker_sandbox"))
         if getattr(exc, "partial_command_runs", None):
             worker_out["command_runs"] = getattr(exc, "partial_command_runs")
         if getattr(exc, "partial_agy_conversation_id", None):

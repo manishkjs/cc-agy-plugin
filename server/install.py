@@ -2745,10 +2745,14 @@ def preflight(
             out["agy_cli"]["adc_seat_error"] = agy_cli_status["adc_seat_error"]
         from server.worker_sandbox import inspect_worker_sandbox
 
-        out["agy_cli"]["worker_sandbox"] = inspect_worker_sandbox(source)
+        out["agy_cli"]["worker_sandbox"] = inspect_worker_sandbox(
+            source, config_dir=agy_cli_status.get("config_dir")
+        )
         if out["agy_cli"]["worker_sandbox"]["error"]:
             issues.append(str(out["agy_cli"]["worker_sandbox"]["error"]))
             out["ready"] = False
+        if out["agy_cli"]["worker_sandbox"].get("warning"):
+            warnings.append(str(out["agy_cli"]["worker_sandbox"]["warning"]))
         from server.bifrost_policy import inspect_bifrost_policy
 
         bifrost_agy_policy = inspect_bifrost_policy(source)

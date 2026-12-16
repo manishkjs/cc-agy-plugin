@@ -112,7 +112,20 @@ Claude Code and OpenCode also get slash commands:
 | `/cc-agy-plugin:agy <task>` | `/agy <task>` | Ask Gemini a question or hand it a code edit |
 | `/cc-agy-plugin:delegate <task>` | `/delegate <task>` | Run a worker, check the result, apply clean diffs |
 | `/cc-agy-plugin:jobs` | `/jobs` | Running and recent jobs with token counts and cost |
-| `/cc-agy-plugin:cost` | `/cost` | Gemini spend for this workspace, in cents |
+| `/cc-agy-plugin:cost` | `/cost` | Gemini spend for this workspace, in cents (add `--true-total` to include lead transcripts) |
+
+### Common workflows
+
+| Goal | What to type | What happens |
+|:--|:--|:--|
+| **Quick question or second opinion** | `/cc-agy-plugin:agy Review my git diff for edge cases.` | Runs one `ask_gemini` turn with no repo copy and no file edits. |
+| **Follow-up on the same files** | `/cc-agy-plugin:agy Using server/jobs.py, what happens on timeout?` then ask again with the same file | On Gemini Enterprise (`agy`), reuses the open conversation (15-minute TTL) and sends only the new question. |
+| **Inspect an image, PDF, or clip** | `Ask Gemini to inspect docs/mock.png and list layout bugs.` | Sends the file via `ask_gemini` `media` (on `agy` `1.3.4+`, uses the media agent with file reading enabled). |
+| **Build a feature or fix a bug** | `/cc-agy-plugin:delegate Add input validation to api/orders.py and run pytest.` | Runs `gemini-4-hydrogen` in a disposable git copy, runs tests, steps up to `gemini-4-neon` on failure under `balanced`, and applies passing diffs. |
+| **Review diffs before applying** | Install with `--no-auto-apply`, or ask to "show the diff before applying" | Holds edits in the isolated copy until you inspect `get_diff` and approve `delegate_apply`. |
+| **Edit 6+ files from one plan** | `Plan the webhook handlers across these 8 files and run delegate_file_batch.` | Checks the plan locally, writes files in parallel with per-file verification, and returns one combined diff. |
+| **Focused one-shot helpers** | Ask for `write_tests_from_cases`, `draft_document`, or `replicate_edit` | Creates one test file, one fact-checked doc, or repeats one hand-made edit across files, then runs checks. |
+| **Check spend or undo a job** | `/cc-agy-plugin:cost --true-total` or `Revert worker job <job_id>.` | Compares dispatched Gemini spend against your lead session, or restores pre-apply backups with `delegate_revert`. |
 
 More prompts, and what happens in a project with no tests, are in the [usage guide](guides/usage.md).
 
@@ -120,13 +133,27 @@ More prompts, and what happens in a project with no tests, are in the [usage gui
 
 ## How it works
 
+### Delegated edits (`delegate_start` / `/delegate`)
+
 1. You ask for a change the usual way. Your lead agent writes a short brief with plan steps and read-only checks such as `pytest` or `go test`.
 2. The plugin copies your tracked and non-ignored files into a standalone git repository. A failed run leaves your working tree untouched.
 3. A Gemini worker reads, edits, and runs commands inside that copy.
 4. The plugin runs the checks and returns pass and fail counts with a diff.
 5. Your lead agent reviews the diff and applies it, or sends follow-up instructions. A receipt records what was applied, and one call undoes it.
 
-Gemini Enterprise seats run through the standalone Antigravity CLI (`agy`). AI Studio keys, Vertex AI projects, and gateways run through the Google Antigravity Python SDK. The plugin picks the right one for you.
+### Quick questions (`ask_gemini` / `/agy`)
+
+Questions and read-only reviews skip the repo copy and run in one turn:
+
+- **AI Studio, Vertex AI, or gateway:** calls `google-genai` directly, with no coding-agent prompt or tools.
+- **Gemini Enterprise (`agy` CLI):** Enterprise sign-in requires the standalone `agy` CLI instead of the direct SDK, so the plugin runs `agy` locally inside an empty temporary folder (or a private per-conversation folder when resuming with `context_files`), sandboxed read-only where supported.
+- **Minimal prompt on `agy` `1.3.4+`:** On a new question, the plugin writes a tiny static custom agent into that folder (never touching `~/.gemini`) and passes `--agent`:
+  - Plain text: `.agents/agents/cc-agy-plugin-ask.md` with `tools: []`.
+  - Valid media attached: `.agents/agents/cc-agy-plugin-ask-media.md` with `read_file` on `agy` `1.5.31+` (or `view_file` on `1.3.4` to `1.5.30`).
+  - Both set `excludeDefaultComponents: true`, `inheritCustomizations: false`, and `inheritMcp: false` so `agy` skips its default coding-agent prompt, default tools, personal rules/skills/plugins, and MCP servers.
+- **Resume and fallback:** Follow-up questions with the same `context_files` pass `--conversation` without `--agent` (plain and media asks use separate conversation keys so a toolless chat is not reused for an attachment). On `agy` older than `1.3.4`, or if `agy` rejects the custom agent on turn 0 (cached for 15 minutes per binary and config folder, e.g. under an org policy), the plugin falls back to the default `agy` agent and resumes any saved default-agent conversation. Ephemeral `--settings` permission deny rules stay enabled whenever `agy` supports them (`1.5.8+`).
+
+Gemini Enterprise seats run through the standalone Antigravity CLI (`agy`). AI Studio keys, Vertex AI projects, and gateways run through the Google Antigravity Python SDK (and `google-genai` for `ask_gemini`). The plugin picks the right one for you.
 
 ---
 
@@ -143,7 +170,7 @@ The routing skill follows this table, so you rarely need to think about it.
 | One new doc, tests from named cases, or one edit repeated across files | Call `draft_document`, `write_tests_from_cases`, or `replicate_edit`. |
 <!-- SHARED:ROUTING_TABLE:END -->
 
-A Flash worker turn is capped at `55` tool calls under `balanced` and `100` under `economy`. Change it with `CC_AGY_FLASH_MAX_TOOL_CALLS`.
+A `gemini-4-hydrogen` worker turn is capped at `55` tool calls under `balanced` and `100` under `economy`. Change it with `CC_AGY_FLASH_MAX_TOOL_CALLS`.
 
 ---
 
@@ -162,7 +189,7 @@ A Flash worker turn is capped at `55` tool calls under `balanced` and `100` unde
 | `economy` | Keeps every call on `gemini-4-hydrogen` | Tight budgets and well-scoped tasks |
 | `quality` | Starts on `gemini-4-carbon` | Hard multi-file bugs and tricky logic |
 
-Set the profile with `--profile` or `CC_AGY_COST_PROFILE`, or pick any model directly (for example `gemini-4-hydrogen`, `gemini-4-neon`, or `gemini-4-carbon`). When running through the standalone `agy` CLI, the plugin automatically discovers the models offered to your signed-in seat via `agy models` (cached in `agy_model_catalog.json`) and maps an unavailable default to the closest offered model. A few flags keep you in charge:
+Set the profile with `--profile` or `CC_AGY_COST_PROFILE`, or pick any model directly (for example `gemini-4-hydrogen`, `gemini-4-neon`, or `gemini-4-carbon`). When running through the standalone `agy` CLI, the plugin automatically discovers the models offered to your signed-in seat via `agy models` (cached in `agy_model_catalog.json`) and maps an unavailable default to the closest offered model. Run `agy update` to stay on `1.5.31+` (minimum supported is `1.1.12`; `1.3.4+` enables minimal `ask_gemini` prompts; `1.5.8+` adds ephemeral `--settings` deny rules; recent builds, verified on `1.5.31`, skip rewriting an already-valid `agentapi` shim so sandboxed worker shell commands work on macOS Seatbelt without making `bin/` writable, though a concurrent interactive `agy` run launched via a different path string can rewrite that shared shim; Linux `bwrap` uses a disposable `tmpfs` for `bin/` when `bin/` is a real, unaliased directory). A few flags keep you in charge:
 
 - `--no-auto-apply` holds every diff until you approve it.
 - `--max-daily-cents 500` sets a UTC daily spend cap.

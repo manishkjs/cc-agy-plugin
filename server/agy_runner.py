@@ -3801,6 +3801,7 @@ def run_antigravity_worker(
     agy_prior_conversation_turns: int | None = None,
     register_cancel: Callable[[Callable[[], None] | None], None] | None = None,
     host_workspace_root: str | Path | None = None,
+    data_dir: str | Path | None = None,
     nm_linked: bool = False,
     isolated_worktree: bool = False,
     turn_instructions: Mapping[str, str] | None = None,
@@ -3868,6 +3869,7 @@ def run_antigravity_worker(
         "allowed_paths": list(allowed_paths) if allowed_paths else [],
         "agy_conversation_id": agy_conversation_id,
         "host_workspace_root": str(Path(host_workspace_root).resolve()) if host_workspace_root else None,
+        "data_dir": str(Path(data_dir).expanduser().resolve()) if data_dir else None,
         "nm_linked": bool(nm_linked),
         "isolated_worktree": bool(isolated_worktree),
         **(
