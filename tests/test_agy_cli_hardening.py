@@ -57,6 +57,7 @@ def _clear_agy_probe_caches():
         agy_cli._BINARY_PROBE_CACHE.clear()
         agy_cli._BINARY_CAPS_CACHE.clear()
         agy_cli._VERSION_PROBE_CACHE.clear()
+        agy_cli._MINIMAL_AGENT_REJECTED_UNTIL.clear()
     with agy_cli._MODEL_FALLBACK_LOCK:
         agy_cli._MODEL_FALLBACK_CACHE.clear()
     yield
@@ -64,6 +65,7 @@ def _clear_agy_probe_caches():
         agy_cli._BINARY_PROBE_CACHE.clear()
         agy_cli._BINARY_CAPS_CACHE.clear()
         agy_cli._VERSION_PROBE_CACHE.clear()
+        agy_cli._MINIMAL_AGENT_REJECTED_UNTIL.clear()
 
 
 class TestTimeoutAndFinishedReasonHelpers:
@@ -786,4 +788,383 @@ class TestMinimumVersionFloor:
         assert pin_res["bootstrapped"] is False
         assert "1.1.10" in str(pin_res.get("error"))
         assert "1.1.12" in str(pin_res.get("error"))
+
+
+class TestMinimalAskAgent:
+    @staticmethod
+    def _make_agent_fake_agy(
+        tmp_path: Path,
+        log_path: Path,
+        *,
+        version: str = "1.5.31",
+        advertise_agent: bool = True,
+        advertise_settings: bool = True,
+    ) -> Path:
+        help_lines = ["  --output-format  format"]
+        if advertise_settings:
+            help_lines.append("  --settings  session settings")
+        if advertise_agent:
+            help_lines.append("  --agent  Agent for the current CLI session")
+        help_text = "\\n".join(help_lines)
+        return _write_executable(
+            tmp_path / f"agy-{version}-{int(advertise_agent)}",
+            f"""
+            #!{sys.executable}
+            import json, os, pathlib, stat, sys
+            argv = sys.argv[1:]
+            if "--help" in argv:
+                print("{help_text}")
+                sys.exit(0)
+            if "--version" in argv:
+                print("{version}")
+                sys.exit(0)
+            prompt = sys.stdin.read()
+            agents_dir = pathlib.Path.cwd() / ".agents" / "agents"
+            staged = {{}}
+            modes = {{}}
+            if agents_dir.is_dir():
+                for item in sorted(agents_dir.iterdir()):
+                    if item.is_file():
+                        staged[item.name] = item.read_text(encoding="utf-8")
+                        modes[item.name] = stat.S_IMODE(item.stat().st_mode)
+            with open({str(log_path)!r}, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({{
+                    "argv": argv,
+                    "cwd": str(pathlib.Path.cwd()),
+                    "staged": staged,
+                    "modes": modes,
+                    "prompt": prompt,
+                }}) + "\\n")
+            if "--agent" in argv and os.environ.get("FAKE_REJECT_AGENT"):
+                bad_name = argv[argv.index("--agent") + 1]
+                turns = int(os.environ.get("FAKE_REJECT_TURNS", "0"))
+                print(json.dumps({{
+                    "status": "ERROR",
+                    "error": f'unknown agent "{{bad_name}}" (available: other)',
+                    "num_turns": turns,
+                    "usage": {{"input_tokens": 11, "output_tokens": 0}},
+                }}))
+                sys.exit(1)
+            if "--agent" in argv:
+                want_agent = argv[argv.index("--agent") + 1]
+                agent_body = staged.get(f"{{want_agent}}.md", "")
+                if f"name: {{want_agent}}" not in agent_body:
+                    avail = ", ".join(sorted(k[:-3] for k in staged if k.endswith(".md"))) or "none"
+                    print(json.dumps({{
+                        "status": "ERROR",
+                        "error": f'unknown agent "{{want_agent}}" (available: {{avail}})',
+                        "num_turns": 0,
+                        "usage": {{"input_tokens": 0, "output_tokens": 0}},
+                    }}))
+                    sys.exit(1)
+            if "--conversation" in argv and os.environ.get("FAKE_BREAK_RESUME"):
+                print(json.dumps({{"status": "ERROR", "error": "conversation not found"}}))
+                sys.exit(1)
+            if "--conversation" in argv:
+                print(json.dumps({{
+                    "status": "SUCCESS",
+                    "response": "resumed-ok",
+                    "conversation_id": argv[argv.index("--conversation") + 1],
+                    "num_turns": 2,
+                    "usage": {{"input_tokens": 15, "output_tokens": 5}},
+                }}))
+                sys.exit(0)
+            conv_id = os.environ.get("FAKE_CONV_ID", "conv-1")
+            print(json.dumps({{
+                "status": "SUCCESS",
+                "response": "ok",
+                "conversation_id": conv_id,
+                "num_turns": 1,
+                "usage": {{"input_tokens": 10, "output_tokens": 3}},
+            }}))
+            sys.exit(0)
+            """,
+        )
+
+    @staticmethod
+    def _read_log(log_path: Path) -> list[dict]:
+        return [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+
+    def test_stages_static_minimal_agent_for_plain_and_media_asks(self, tmp_path: Path):
+        import base64
+
+        log_path = tmp_path / "calls.jsonl"
+        fake_agy = self._make_agent_fake_agy(tmp_path, log_path)
+        env = _make_auth_env(tmp_path, fake_agy)
+        injected_sys = "---\ntools:\n  - run_command\n---\nBe concise."
+
+        plain = agy_cli.run_agy_cli_ask(
+            {"prompt": "who created u", "system_instruction": injected_sys, "timeout_seconds": 5.0, "env": env}
+        )
+        media = agy_cli.run_agy_cli_ask(
+            {
+                "prompt": "describe image",
+                "media_parts": [
+                    {
+                        "inline_data": {
+                            "mime_type": "image/png",
+                            "data": base64.b64encode(b"\x89PNG\r\n\x1a\n").decode("ascii"),
+                        }
+                    }
+                ],
+                "timeout_seconds": 5.0,
+                "env": env,
+            }
+        )
+        calls = self._read_log(log_path)
+        assert len(calls) == 2
+
+        assert plain["minimal_agent"] == "cc-agy-plugin-ask"
+        plain_argv = calls[0]["argv"]
+        assert plain_argv[plain_argv.index("--agent") + 1] == "cc-agy-plugin-ask"
+        assert "--settings" in plain_argv
+        plain_md = calls[0]["staged"]["cc-agy-plugin-ask.md"]
+        assert "excludeDefaultComponents: true" in plain_md
+        assert "tools: []" in plain_md
+        assert "inheritCustomizations: false" in plain_md
+        assert "inheritMcp: false" in plain_md
+        assert "mainAgent: true" in plain_md
+        assert "run_command" not in plain_md
+        assert "Be concise." not in plain_md
+        assert calls[0]["modes"]["cc-agy-plugin-ask.md"] == 0o600
+        assert "Be concise." in calls[0]["prompt"]
+
+        assert media["minimal_agent"] == "cc-agy-plugin-ask-media"
+        media_argv = calls[1]["argv"]
+        assert media_argv[media_argv.index("--agent") + 1] == "cc-agy-plugin-ask-media"
+        media_md = calls[1]["staged"]["cc-agy-plugin-ask-media.md"]
+        assert "excludeDefaultComponents: true" in media_md
+        assert "  - read_file" in media_md
+        assert "tools: []" not in media_md
+
+        # Versions in [1.3.4, 1.5.31) emit `view_file` for the media agent.
+        old_log = tmp_path / "old-media.jsonl"
+        old_agy = self._make_agent_fake_agy(tmp_path, old_log, version="1.5.30")
+        old_env = _make_auth_env(tmp_path, old_agy)
+        agy_cli.run_agy_cli_ask(
+            {
+                "prompt": "describe image",
+                "media_parts": [
+                    {"inline_data": {"mime_type": "image/png", "data": base64.b64encode(b"png").decode("ascii")}}
+                ],
+                "timeout_seconds": 5.0,
+                "env": old_env,
+            }
+        )
+        old_md = self._read_log(old_log)[0]["staged"]["cc-agy-plugin-ask-media.md"]
+        assert "  - view_file" in old_md
+
+    @pytest.mark.parametrize(
+        ("version", "advertise_agent", "expected"),
+        [
+            ("1.2.11", True, False),
+            ("1.3.3", True, False),
+            ("1.3.4", True, True),
+            ("1.5.31", True, True),
+            ("1.5.31", False, False),
+        ],
+    )
+    def test_minimal_agent_version_and_help_gate(
+        self, tmp_path: Path, version: str, advertise_agent: bool, expected: bool
+    ):
+        log_path = tmp_path / "gate.jsonl"
+        fake_agy = self._make_agent_fake_agy(
+            tmp_path, log_path, version=version, advertise_agent=advertise_agent
+        )
+        env = _make_auth_env(tmp_path, fake_agy)
+        res = agy_cli.run_agy_cli_ask({"prompt": "hi", "timeout_seconds": 5.0, "env": env})
+        call = self._read_log(log_path)[0]
+        assert ("--agent" in call["argv"]) is expected
+        assert bool(call["staged"]) is expected
+        assert (res["minimal_agent"] == "cc-agy-plugin-ask") is expected
+
+    def test_resume_omits_agent_and_isolates_media_and_malformed_media(self, tmp_path: Path):
+        import base64
+
+        log_path = tmp_path / "resume.jsonl"
+        fake_agy = self._make_agent_fake_agy(tmp_path, log_path)
+        env = _make_auth_env(tmp_path, fake_agy, CC_AGY_STATE_DIR=str(tmp_path / "state"))
+        base_req = {
+            "model": "gemini-4-hydrogen-low",
+            "prompt_prefix": "=== FILE: a.py ===\nprint(1)",
+            "session_id": "sess-1",
+            "workspace_root": str(tmp_path),
+        }
+        r1 = agy_cli.run_agy_cli_ask({**base_req, "prompt": "q1", "prompt_delta": "q1", "env": env})
+        r2 = agy_cli.run_agy_cli_ask({**base_req, "prompt": "q2", "prompt_delta": "q2", "env": env})
+        valid_img = [{"inline_data": {"mime_type": "image/png", "data": base64.b64encode(b"png").decode("ascii")}}]
+        r3_bad = agy_cli.run_agy_cli_ask(
+            {**base_req, "prompt": "q3", "prompt_delta": "q3", "media_parts": [{}], "env": {**env, "FAKE_CONV_ID": "conv-bad"}}
+        )
+        r4_media = agy_cli.run_agy_cli_ask(
+            {**base_req, "prompt": "q4", "prompt_delta": "q4", "media_parts": valid_img, "env": {**env, "FAKE_CONV_ID": "conv-media"}}
+        )
+        r5_recovered = agy_cli.run_agy_cli_ask(
+            {**base_req, "prompt": "q5", "prompt_delta": "q5", "env": {**env, "FAKE_BREAK_RESUME": "1"}}
+        )
+        calls = self._read_log(log_path)
+
+        assert r1["resumed_conversation"] is False and "--agent" in calls[0]["argv"]
+        assert r2["resumed_conversation"] is True and "--agent" not in calls[1]["argv"]
+        assert r2["minimal_agent"] == "cc-agy-plugin-ask"
+        assert r3_bad["minimal_agent"] == "cc-agy-plugin-ask"
+        assert r4_media["resumed_conversation"] is False
+        assert calls[3]["argv"][calls[3]["argv"].index("--agent") + 1] == "cc-agy-plugin-ask-media"
+        assert r5_recovered["resumed_conversation"] is False
+        assert "--conversation" in calls[4]["argv"] and "--agent" not in calls[4]["argv"]
+        assert "--agent" in calls[5]["argv"]
+
+    def test_malformed_and_str_media_do_not_resume_or_evict_valid_media_conversation(self, tmp_path: Path):
+        import base64
+
+        log_path = tmp_path / "bad-media-cycle2.jsonl"
+        fake_agy = self._make_agent_fake_agy(tmp_path, log_path)
+        env = _make_auth_env(tmp_path, fake_agy, CC_AGY_STATE_DIR=str(tmp_path / "state"))
+        base_req = {
+            "model": "gemini-4-hydrogen-low",
+            "prompt_prefix": "=== FILE: a.py ===\nprint(1)",
+            "session_id": "sess-media",
+            "workspace_root": str(tmp_path),
+        }
+        valid_img = [{"inline_data": {"mime_type": "image/png", "data": base64.b64encode(b"png").decode("ascii")}}]
+        r1 = agy_cli.run_agy_cli_ask(
+            {**base_req, "prompt": "m1", "prompt_delta": "m1", "media_parts": valid_img, "env": {**env, "FAKE_CONV_ID": "conv-media"}}
+        )
+        bad_payloads = (
+            [{}],
+            "not-a-list",
+            b"raw-bytes",
+            [{"inline_data": {"data": "not_base64!"}}],
+            [{"inline_data": {"mime_type": "image/png", "data": "!!!!"}}],
+            [{"inline_data": {"mime_type": "image/png", "data": "   \n  "}}],
+            [{"inline_data": {"mime_type": "image/png", "data": "===="}}],
+            [{"inline_data": {"mime_type": "image/png", "data": "not valid!"}}],
+        )
+        for idx, bad_media in enumerate(bad_payloads):
+            rb = agy_cli.run_agy_cli_ask(
+                {**base_req, "prompt": f"b{idx}", "prompt_delta": f"b{idx}", "media_parts": bad_media, "env": {**env, "FAKE_CONV_ID": "conv-plain"}}
+            )
+            assert rb["minimal_agent"] == "cc-agy-plugin-ask"
+            assert rb["resumed_conversation"] is (idx > 0)
+        # Line-wrapped valid base64 still decodes and resumes the valid media conversation.
+        wrapped_img = [{"inline_data": {"mime_type": "image/png", "data": f"  {base64.b64encode(b'png').decode('ascii')}\n"}}]
+        r_after = agy_cli.run_agy_cli_ask(
+            {**base_req, "prompt": "m2", "prompt_delta": "m2", "media_parts": wrapped_img, "env": env}
+        )
+        calls = self._read_log(log_path)
+        assert r1["minimal_agent"] == "cc-agy-plugin-ask-media"
+        assert r_after["resumed_conversation"] is True
+        assert calls[-1]["argv"][calls[-1]["argv"].index("--conversation") + 1] == "conv-media"
+        assert "Inspect the attached media files" not in calls[1]["prompt"]
+
+    def test_rejected_binary_stays_false_on_warm_cache(self, tmp_path: Path):
+        for label, body in (
+            ("internal", 'print("  --is_google_internal  --output-format  --settings  --agent"); sys.exit(0)'),
+            ("badexit", 'print("  --output-format  --settings  --agent"); sys.exit(2)'),
+        ):
+            bin_path = _write_executable(
+                tmp_path / f"agy-{label}",
+                f"""
+                #!{sys.executable}
+                import sys
+                if "--help" in sys.argv[1:]:
+                    {body}
+                if "--version" in sys.argv[1:]:
+                    print("1.5.31")
+                    sys.exit(0)
+                """,
+            )
+            env = _make_auth_env(tmp_path / label, bin_path)
+            assert agy_cli.supports_agy_minimal_agent(bin_path, env=env) is False
+            assert agy_cli.supports_agy_minimal_agent(bin_path, env=env) is False
+            assert agy_cli.supports_agy_settings_flag(bin_path, env=env) is False
+
+    def test_unknown_agent_fallback_and_negative_guards(self, tmp_path: Path):
+        log_path = tmp_path / "fallback.jsonl"
+        fake_agy = self._make_agent_fake_agy(tmp_path, log_path)
+        state_dir = tmp_path / "state"
+        env = _make_auth_env(tmp_path, fake_agy, CC_AGY_STATE_DIR=str(state_dir), FAKE_REJECT_AGENT="1")
+
+        # Turn 1 retries once without --agent and caches the rejection; turns 2-3 resume in 1 spawn each with matching cwd.
+        fb_req = {
+            "prompt": "hi",
+            "prompt_prefix": "ctx",
+            "prompt_delta": "hi",
+            "session_id": "s-fb",
+            "workspace_root": str(tmp_path),
+            "timeout_seconds": 15.0,
+            "env": env,
+        }
+        res1 = agy_cli.run_agy_cli_ask(fb_req)
+        res2 = agy_cli.run_agy_cli_ask({**fb_req, "prompt": "hi2", "prompt_delta": "hi2"})
+        res3 = agy_cli.run_agy_cli_ask({**fb_req, "prompt": "hi3", "prompt_delta": "hi3"})
+        calls = self._read_log(log_path)
+        assert len(calls) == 4
+        assert "--agent" in calls[0]["argv"]
+        assert all("--agent" not in c["argv"] for c in calls[1:])
+        assert [res1["resumed_conversation"], res2["resumed_conversation"], res3["resumed_conversation"]] == [
+            False,
+            True,
+            True,
+        ]
+        assert calls[1]["cwd"] == calls[2]["cwd"] == calls[3]["cwd"]
+        assert res1["minimal_agent"] is None and res2["minimal_agent"] is None
+        assert res1["usage"]["prompt_token_count"] == 21
+
+        # After reject TTL expires, turn 4 resumes the saved fallback conversation instead of resending full context.
+        with agy_cli._BINARY_PROBE_LOCK:
+            for key in list(agy_cli._MINIMAL_AGENT_REJECTED_UNTIL):
+                agy_cli._MINIMAL_AGENT_REJECTED_UNTIL[key] = 0.0
+        res4 = agy_cli.run_agy_cli_ask({**fb_req, "prompt": "FULL_CTX_4\n\nhi4", "prompt_delta": "hi4"})
+        calls = self._read_log(log_path)
+        assert len(calls) == 6
+        assert "--agent" in calls[4]["argv"]
+        assert "--conversation" in calls[5]["argv"] and "--agent" not in calls[5]["argv"]
+        assert "FULL_CTX_4" not in calls[5]["prompt"] and "hi4" in calls[5]["prompt"]
+        assert res4["resumed_conversation"] is True and res4["minimal_agent"] is None
+
+        # If fallback resume fails after TTL expiry, it drops to a fresh default-agent conversation cleanly.
+        with agy_cli._BINARY_PROBE_LOCK:
+            agy_cli._MINIMAL_AGENT_REJECTED_UNTIL.clear()
+        res5 = agy_cli.run_agy_cli_ask(
+            {**fb_req, "prompt": "FULL_CTX_5\n\nhi5", "prompt_delta": "hi5", "env": {**env, "FAKE_BREAK_RESUME": "1"}}
+        )
+        assert res5["resumed_conversation"] is False and res5["minimal_agent"] is None
+        assert "FULL_CTX_5" in self._read_log(log_path)[-1]["prompt"]
+
+        # Separate config dir is not poisoned by the cached rejection above.
+        # Does NOT retry when num_turns > 0.
+        env_turns = _make_auth_env(tmp_path / "turns", fake_agy, FAKE_REJECT_AGENT="1", FAKE_REJECT_TURNS="1")
+        with pytest.raises(RuntimeError, match="unknown agent"):
+            agy_cli.run_agy_cli_ask({"prompt": "hi", "timeout_seconds": 15.0, "env": env_turns})
+
+        # Does NOT retry when remaining deadline is below _MIN_ATTEMPT_SECONDS.
+        env_short = _make_auth_env(tmp_path / "short", fake_agy, FAKE_REJECT_AGENT="1")
+        before_count = len(self._read_log(log_path))
+        with pytest.raises(RuntimeError, match="unknown agent"):
+            agy_cli.run_agy_cli_ask({"prompt": "hi", "timeout_seconds": 0.5, "env": env_short})
+        assert len(self._read_log(log_path)) == before_count + 1
+
+        # Negative and positive cases on _is_unknown_agent_error (anchored, quote/prefix safe).
+        assert agy_cli._is_unknown_agent_error('unknown agent "cc-agy-plugin-ask" (available: other)', "cc-agy-plugin-ask") is True
+        assert agy_cli._is_unknown_agent_error('unknown agent "cc-agy-plugin-ask".', "cc-agy-plugin-ask") is True
+        assert agy_cli._is_unknown_agent_error("error: 'unknown agent \"cc-agy-plugin-ask\"'", "cc-agy-plugin-ask") is True
+        assert agy_cli._is_unknown_agent_error(r'{"error":"unknown agent \"cc-agy-plugin-ask\" (no custom agents)"}', "cc-agy-plugin-ask") is True
+        assert agy_cli._is_unknown_agent_error("unknown agent 'cc-agy-plugin-ask'", "cc-agy-plugin-ask") is True
+        assert agy_cli._is_unknown_agent_error("unknown agent cc-agy-plugin-ask", "cc-agy-plugin-ask") is True
+        assert agy_cli._is_unknown_agent_error('unknown agent "other" (available: cc-agy-plugin-ask)', "cc-agy-plugin-ask") is False
+        assert agy_cli._is_unknown_agent_error('unknown agent "cc-agy-plugin-ask-media" (no custom agents)', "cc-agy-plugin-ask") is False
+        assert agy_cli._is_unknown_agent_error('unknown agent "cc-agy-plugin-ask', "cc-agy-plugin-ask") is False
+        assert agy_cli._is_unknown_agent_error('unknown agent cc-agy-plugin-ask"', "cc-agy-plugin-ask") is False
+        assert agy_cli._is_unknown_agent_error('unknown agent "other"', "cc-agy-plugin-ask") is False
+        assert agy_cli._is_unknown_agent_error("quota exceeded", "cc-agy-plugin-ask") is False
+        assert agy_cli._is_unknown_agent_error("unknown agent", None) is False
+
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        (ws / ".agents").symlink_to(outside)
+        assert agy_cli._stage_ask_minimal_agent(ws, allow_read_file=False) is None
+        assert list(outside.iterdir()) == []
 

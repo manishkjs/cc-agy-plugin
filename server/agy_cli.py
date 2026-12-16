@@ -136,6 +136,9 @@ _THINKING_TO_EFFORT: dict[str, str] = {
 _BINARY_PROBE_LOCK = threading.Lock()
 _BINARY_PROBE_CACHE: dict[tuple[str, int, int], tuple[bool, str]] = {}
 _BINARY_CAPS_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
+_MINIMAL_AGENT_REJECT_TTL_SECONDS = 900.0
+_MINIMAL_AGENT_REJECT_MAX_ENTRIES = 64
+_MINIMAL_AGENT_REJECTED_UNTIL: dict[tuple[str, int, int, str], float] = {}
 
 _MODEL_FALLBACK_LOCK = threading.Lock()
 _MODEL_FALLBACK_CACHE: dict[tuple[str, str, str, str], str] = {}
@@ -145,6 +148,13 @@ _MODEL_FALLBACK_CACHE: dict[tuple[str, str, str, str], str] = {}
 # as slash commands instead of prompt text.
 MIN_SUPPORTED_AGY_CLI_VERSION = "1.1.12"
 _MIN_SUPPORTED_AGY_CLI_VERSION_TUPLE = (1, 1, 12)
+# `excludeDefaultComponents: true` shipped in `agy` 1.2.1, headless discovery
+# of workspace `.agents/agents/` custom agents was fixed in `agy` 1.2.11, and
+# `agy` 1.3.4 stopped silently running the default agent when `--agent` fails.
+_MIN_MINIMAL_AGENT_VERSION_TUPLE = (1, 3, 4)
+# Canonical file-read tool name `read_file` is verified on `agy` 1.5.31+;
+# older builds in `[1.3.4, 1.5.31)` use `view_file`.
+_READ_FILE_TOOL_VERSION_TUPLE = (1, 5, 31)
 _AGY_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)(?:\.(\d+))?")
 _AGY_VERSION_LINE_RE = re.compile(
     r"^(?:(?:agy|antigravity(?:[\s-]+cli)?)\s+)?(?:version\s+)?"
@@ -152,6 +162,9 @@ _AGY_VERSION_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _AGY_SETTINGS_FLAG_RE = re.compile(r"(?:^|\s)--settings(?:\s|=|$)")
+_AGY_AGENT_FLAG_RE = re.compile(r"(?:^|\s)--agent(?:\s|=|$)")
+_ASK_MINIMAL_AGENT_NAME = "cc-agy-plugin-ask"
+_ASK_MINIMAL_MEDIA_AGENT_NAME = "cc-agy-plugin-ask-media"
 
 # Ephemeral `--settings` deny lists applied whenever `agy --help` advertises
 # `--settings` (introduced in `agy` 1.5.8). Covers all 8 `agy` permission
@@ -538,7 +551,12 @@ def is_external_agy_binary(
         return verdict
 
     combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-    caps: frozenset[str] = frozenset({"--settings"}) if _AGY_SETTINGS_FLAG_RE.search(combined) else frozenset()
+    cap_set: set[str] = set()
+    if _AGY_SETTINGS_FLAG_RE.search(combined):
+        cap_set.add("--settings")
+    if _AGY_AGENT_FLAG_RE.search(combined):
+        cap_set.add("--agent")
+    caps: frozenset[str] = frozenset(cap_set)
     if "--is_google_internal" in combined or "--use_stubby_auth" in combined:
         verdict = (False, "internal_jetski_binary")
     elif proc.returncode != 0:
@@ -550,15 +568,16 @@ def is_external_agy_binary(
 
     with _BINARY_PROBE_LOCK:
         _BINARY_PROBE_CACHE[cache_key] = verdict
-        _BINARY_CAPS_CACHE[cache_key] = caps
+        _BINARY_CAPS_CACHE[cache_key] = caps if verdict[0] else frozenset()
     return verdict
 
 
-def supports_agy_settings_flag(
+def _supports_agy_help_flag(
     agy_bin: str | Path | None,
+    flag: str,
     env: Mapping[str, str] | None = None,
 ) -> bool:
-    """Return True when `agy_bin --help` advertises the ephemeral `--settings` flag."""
+    """Return True when `agy_bin --help` advertises `flag`, cached by file stat."""
     if not agy_bin:
         return False
     cand = Path(agy_bin).expanduser()
@@ -570,12 +589,84 @@ def supports_agy_settings_flag(
     cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
     with _BINARY_PROBE_LOCK:
         if cache_key in _BINARY_PROBE_CACHE and cache_key in _BINARY_CAPS_CACHE:
-            return "--settings" in _BINARY_CAPS_CACHE[cache_key]
+            return bool(_BINARY_PROBE_CACHE[cache_key][0]) and flag in _BINARY_CAPS_CACHE[cache_key]
     ok, _ = is_external_agy_binary(cand, env=env)
     if not ok:
         return False
     with _BINARY_PROBE_LOCK:
-        return "--settings" in _BINARY_CAPS_CACHE.get(cache_key, frozenset())
+        return flag in _BINARY_CAPS_CACHE.get(cache_key, frozenset())
+
+
+def supports_agy_settings_flag(
+    agy_bin: str | Path | None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when `agy_bin --help` advertises the ephemeral `--settings` flag."""
+    return _supports_agy_help_flag(agy_bin, "--settings", env=env)
+
+
+def supports_agy_minimal_agent(
+    agy_bin: str | Path | None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when `agy_bin` supports `--agent` and is version 1.3.4 or newer."""
+    if not _supports_agy_help_flag(agy_bin, "--agent", env=env):
+        return False
+    parsed = parse_agy_version_tuple(probe_agy_cli_version(agy_bin, env=env))
+    return parsed is not None and parsed >= _MIN_MINIMAL_AGENT_VERSION_TUPLE
+
+
+def _minimal_agent_reject_key(
+    agy_bin: str | Path | None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, int, int, str] | None:
+    if not agy_bin:
+        return None
+    try:
+        resolved = Path(agy_bin).expanduser().resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    cfg_dir = os.path.abspath(os.path.expanduser(str(agy_cli_config_dir(env))))
+    return (str(resolved), st.st_mtime_ns, st.st_size, cfg_dir)
+
+
+def _is_minimal_agent_rejected(
+    agy_bin: str | Path | None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True while a recent zero-turn rejection of the minimal agent is cached."""
+    key = _minimal_agent_reject_key(agy_bin, env=env)
+    if key is None:
+        return False
+    now = time.monotonic()
+    with _BINARY_PROBE_LOCK:
+        until = _MINIMAL_AGENT_REJECTED_UNTIL.get(key)
+        if until is None:
+            return False
+        if until <= now:
+            _MINIMAL_AGENT_REJECTED_UNTIL.pop(key, None)
+            return False
+        return True
+
+
+def _note_minimal_agent_rejected(
+    agy_bin: str | Path | None,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Cache a zero-turn minimal-agent rejection for `(agy_bin, config_dir)` with a bounded TTL."""
+    key = _minimal_agent_reject_key(agy_bin, env=env)
+    if key is None:
+        return
+    now = time.monotonic()
+    with _BINARY_PROBE_LOCK:
+        expired = [k for k, until in _MINIMAL_AGENT_REJECTED_UNTIL.items() if until <= now]
+        for k in expired:
+            _MINIMAL_AGENT_REJECTED_UNTIL.pop(k, None)
+        while len(_MINIMAL_AGENT_REJECTED_UNTIL) >= _MINIMAL_AGENT_REJECT_MAX_ENTRIES and key not in _MINIMAL_AGENT_REJECTED_UNTIL:
+            oldest = min(_MINIMAL_AGENT_REJECTED_UNTIL, key=_MINIMAL_AGENT_REJECTED_UNTIL.__getitem__)
+            _MINIMAL_AGENT_REJECTED_UNTIL.pop(oldest, None)
+        _MINIMAL_AGENT_REJECTED_UNTIL[key] = now + _MINIMAL_AGENT_REJECT_TTL_SECONDS
 
 
 _VERSION_PROBE_CACHE: dict[tuple[str, int, int], str | None] = {}
@@ -1724,6 +1815,7 @@ def ensure_agy_cli_installed(
             _BINARY_PROBE_CACHE.clear()
             _BINARY_CAPS_CACHE.clear()
             _VERSION_PROBE_CACHE.clear()
+            _MINIMAL_AGENT_REJECTED_UNTIL.clear()
         resolved_py, skipped_py = resolve_agy_cli_binary(source)
         if resolved_py is None:
             return {
@@ -1800,6 +1892,7 @@ def ensure_agy_cli_installed(
         _BINARY_PROBE_CACHE.clear()
         _BINARY_CAPS_CACHE.clear()
         _VERSION_PROBE_CACHE.clear()
+        _MINIMAL_AGENT_REJECTED_UNTIL.clear()
 
     resolved_after, skipped_after = resolve_agy_cli_binary(source)
     if resolved_after is None:
@@ -3916,6 +4009,7 @@ def _run_json_envelope_once(
     conversation_id: str | None = None,
     stop_event: threading.Event | None = None,
     allow_read_file: bool = False,
+    agent: str | None = None,
 ) -> dict[str, Any]:
     if not prompt_text or not prompt_text.strip():
         raise ValueError("Worker prompt cannot be empty.")
@@ -3952,6 +4046,8 @@ def _run_json_envelope_once(
     settings_enforced = supports_agy_settings_flag(agy_bin, env=env)
     if settings_enforced:
         cmd.extend(["--settings", _build_ephemeral_settings_json(allow_read_file=allow_read_file)])
+    if agent and not conversation_id:
+        cmd.extend(["--agent", agent])
     if model:
         cmd.extend(["--model", model])
     if effort:
@@ -4165,6 +4261,8 @@ def _ask_resume_key(
     effort: str | None,
     system_instruction: str,
     env: Mapping[str, str] | None,
+    *,
+    agent_name: str | None = None,
 ) -> str | None:
     """Return the conversation lookup key for a resumable ask, or None when it cannot resume."""
     if request.get("stateless"):
@@ -4179,20 +4277,105 @@ def _ask_resume_key(
         return None
     conv_tag = str(request.get("conversation_tag") or "").strip()
     effective_session = f"{session_id}:{conv_tag}" if conv_tag else session_id
+    key_prefix = f"{system_instruction}\x00{prefix}"
+    if agent_name:
+        key_prefix = f"{key_prefix}\x00agent={agent_name}"
     return conversation_key(
         session_id=effective_session,
         model=model,
         effort=effort,
         workspace=str(request.get("workspace_root") or ""),
-        prefix=f"{system_instruction}\x00{prefix}",
+        prefix=key_prefix,
         config_dir=str(agy_cli_config_dir(env)),
     )
 
 
-def _stage_ask_media_parts(target_dir: str | Path, media_parts: Sequence[Any] | None) -> str:
-    """Write inline `media_parts` into `target_dir/.agy_media` so `agy` can inspect them locally."""
-    if not media_parts:
-        return ""
+def _build_ask_agent_markdown(*, allow_read_file: bool, read_tool: str = "read_file") -> tuple[str, str]:
+    """Return `(agent_name, markdown)` for a minimal single-shot `agy` agent."""
+    if allow_read_file:
+        name = _ASK_MINIMAL_MEDIA_AGENT_NAME
+        desc = "Minimal single-shot Q&A agent with file reading for attached media."
+        tools_yaml = f"tools:\n  - {read_tool}"
+        body = "You are a concise, accurate assistant. Answer directly from the prompt context and attached files provided."
+    else:
+        name = _ASK_MINIMAL_AGENT_NAME
+        desc = "Minimal single-shot Q&A agent without default tools or prompt sections."
+        tools_yaml = "tools: []"
+        body = "You are a concise, accurate assistant. Answer directly from the prompt context provided."
+    markdown = (
+        "---\n"
+        f"name: {name}\n"
+        f"description: {desc}\n"
+        "mainAgent: true\n"
+        "subagent: false\n"
+        "hidden: true\n"
+        "excludeDefaultComponents: true\n"
+        f"{tools_yaml}\n"
+        "inheritCustomizations: false\n"
+        "inheritMcp: false\n"
+        "---\n"
+        f"{body}\n"
+    )
+    return name, markdown
+
+
+def _stage_ask_minimal_agent(
+    target_dir: str | Path,
+    *,
+    allow_read_file: bool,
+    read_tool: str = "read_file",
+) -> str | None:
+    """Atomically write the static minimal agent Markdown into `target_dir/.agents/agents/`.
+
+    Returns the agent name on success, or None if staging is refused (symlinked
+    path) or fails with an `OSError`, so callers can fall back to the default
+    agent under the existing permission deny rules.
+    """
+    name, markdown = _build_ask_agent_markdown(allow_read_file=allow_read_file, read_tool=read_tool)
+    base = Path(target_dir)
+    dot_agents = base / ".agents"
+    agents_dir = dot_agents / "agents"
+    tmp_name: str | None = None
+    try:
+        for candidate in (dot_agents, agents_dir):
+            if candidate.is_symlink() or (candidate.exists() and not candidate.is_dir()):
+                return None
+            candidate.mkdir(mode=0o700, exist_ok=True)
+        dest = agents_dir / f"{name}.md"
+        if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+            return None
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{name}.", dir=str(agents_dir))
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(markdown)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, dest)
+        tmp_name = None
+        return name
+    except OSError:
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+        return None
+
+
+def _is_unknown_agent_error(err_text: str, agent_name: str | None) -> bool:
+    """Return True when `agy` rejected `agent_name` as unknown or unavailable."""
+    if not agent_name or not err_text:
+        return False
+    escaped = re.escape(agent_name)
+    pattern = (
+        rf'unknown agent\s+(?:'
+        rf'(?P<quote>\\?["\']){escaped}(?P=quote)'
+        rf'|{escaped}(?=$|[^A-Za-z0-9_.\-\'"/])'
+        rf')'
+    )
+    return re.search(pattern, err_text, re.IGNORECASE) is not None
+
+
+def _decode_ask_media_parts(media_parts: Sequence[Any] | None) -> list[tuple[str, bytes]]:
+    """Validate and base64-decode inline `media_parts` into `(filename, data)` pairs."""
+    if not media_parts or isinstance(media_parts, (str, bytes, bytearray)):
+        return []
     import base64
 
     ext_by_mime = {
@@ -4212,11 +4395,7 @@ def _stage_ask_media_parts(target_dir: str | Path, media_parts: Sequence[Any] | 
         "video/webm": ".webm",
         "video/mpeg": ".mpeg",
     }
-    media_dir = Path(target_dir) / ".agy_media"
-    media_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with contextlib.suppress(OSError):
-        os.chmod(media_dir, 0o700)
-    staged_rels: list[str] = []
+    decoded: list[tuple[str, bytes]] = []
     for idx, part in enumerate(media_parts, start=1):
         if not isinstance(part, Mapping):
             continue
@@ -4224,22 +4403,52 @@ def _stage_ask_media_parts(target_dir: str | Path, media_parts: Sequence[Any] | 
         if not isinstance(inline, Mapping):
             continue
         raw_b64 = inline.get("data")
-        mime = str(inline.get("mimeType") or inline.get("mime_type") or "").lower()
         if not isinstance(raw_b64, str) or not raw_b64:
             continue
+        compact_b64 = re.sub(r"\s+", "", raw_b64)
+        if not compact_b64:
+            continue
+        mime = str(inline.get("mimeType") or inline.get("mime_type") or "").lower()
+        try:
+            payload = base64.b64decode(compact_b64, validate=True)
+        except (ValueError, TypeError):
+            continue
+        if not payload:
+            continue
         ext = ext_by_mime.get(mime, ".bin")
-        fname = f"attachment_{idx}{ext}"
+        decoded.append((f"attachment_{idx}{ext}", payload))
+    return decoded
+
+
+def _write_decoded_ask_media_parts(
+    target_dir: str | Path,
+    decoded_parts: Sequence[tuple[str, bytes]],
+) -> str:
+    """Write pre-decoded `(filename, data)` media items into `target_dir/.agy_media`."""
+    if not decoded_parts:
+        return ""
+    media_dir = Path(target_dir) / ".agy_media"
+    media_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.suppress(OSError):
+        os.chmod(media_dir, 0o700)
+    staged_rels: list[str] = []
+    for fname, payload in decoded_parts:
         try:
             dest_file = media_dir / fname
-            dest_file.write_bytes(base64.b64decode(raw_b64))
+            dest_file.write_bytes(payload)
             with contextlib.suppress(OSError):
                 os.chmod(dest_file, 0o600)
             staged_rels.append(f".agy_media/{fname}")
-        except (OSError, ValueError):
+        except OSError:
             continue
     if not staged_rels:
         return ""
     return f"\n\n[Attached media files in workspace: {', '.join(staged_rels)}]"
+
+
+def _stage_ask_media_parts(target_dir: str | Path, media_parts: Sequence[Any] | None) -> str:
+    """Write inline `media_parts` into `target_dir/.agy_media` so `agy` can inspect them locally."""
+    return _write_decoded_ask_media_parts(target_dir, _decode_ask_media_parts(media_parts))
 
 
 def run_agy_cli_ask(request: dict[str, Any]) -> dict[str, Any]:
@@ -4276,10 +4485,17 @@ def run_agy_cli_ask(request: dict[str, Any]) -> dict[str, Any]:
 
     prompt = str(request.get("prompt") or "")
     sys_inst = str(request.get("system_instruction") or "").strip()
-    media_parts = request.get("media_parts") if isinstance(request.get("media_parts"), Sequence) else None
+    raw_media = request.get("media_parts")
+    media_parts = (
+        raw_media
+        if isinstance(raw_media, Sequence) and not isinstance(raw_media, (str, bytes, bytearray))
+        else None
+    )
+    decoded_media = _decode_ask_media_parts(media_parts)
+    has_media = bool(decoded_media)
     no_tools_note = (
         "[Single-Shot Query Mode: Inspect the attached media files and prompt context below without modifying workspace files.]"
-        if media_parts
+        if has_media
         else "[Single-Shot Query Mode: Answer directly from the prompt context below without invoking workspace tools.]"
     )
     if sys_inst:
@@ -4306,83 +4522,171 @@ def run_agy_cli_ask(request: dict[str, Any]) -> dict[str, Any]:
         attempts_started[0] += 1
         return max(0.05, remaining)
 
-    lookup_key = _ask_resume_key(request, active_model, active_effort, sys_inst, env)
+    minimal_agent_supported = supports_agy_minimal_agent(agy_bin, env=env) and not _is_minimal_agent_rejected(
+        agy_bin, env=env
+    )
+    parsed_cli_ver = parse_agy_version_tuple(probe_agy_cli_version(agy_bin, env=env)) if minimal_agent_supported else None
+    media_read_tool = (
+        "read_file"
+        if parsed_cli_ver is not None and parsed_cli_ver >= _READ_FILE_TOOL_VERSION_TUPLE
+        else "view_file"
+    )
+    requested_agent = (
+        (_ASK_MINIMAL_MEDIA_AGENT_NAME if has_media else _ASK_MINIMAL_AGENT_NAME)
+        if minimal_agent_supported
+        else None
+    )
+    lookup_key = _ask_resume_key(
+        request, active_model, active_effort, sys_inst, env, agent_name=requested_agent
+    )
     resumed = lookup_conversation(lookup_key, env) if lookup_key else None
     lease_held = resumed is not None and bool(lookup_key)
     failed_attempts_usage = convert_agy_usage_to_vertex(None)
     stop_evt = request.get("stop_event") if isinstance(request.get("stop_event"), threading.Event) else None
+    active_agent: str | None = None
+    fallback_triggered = False
 
     try:
         with tempfile.TemporaryDirectory(prefix="cc-agy-ask-") as temp_cwd:
             ask_cwd = str(conversation_workspace_dir(lookup_key, env)) if lookup_key else temp_cwd
-            media_note = _stage_ask_media_parts(ask_cwd, media_parts)
+            media_note = _write_decoded_ask_media_parts(ask_cwd, decoded_media)
+            active_cwd = ask_cwd
+            active_media_note = media_note
+            staged_media_cwds: set[str] = {ask_cwd} if media_note else set()
             try:
-                effective_full_prompt = f"{full_prompt}{media_note}" if media_note else full_prompt
+                effective_full_prompt = f"{full_prompt}{active_media_note}" if active_media_note else full_prompt
                 out: dict[str, Any] | None = None
-                if resumed is not None and lookup_key:
-                    delta_prompt = f"{no_tools_note}\n\n{request['prompt_delta']}{media_note}"
+                def _try_resume_ask(
+                    conv_key: str,
+                    conv_entry: Mapping[str, Any],
+                    cwd: str,
+                    cur_media_note: str,
+                ) -> dict[str, Any] | None:
+                    nonlocal lease_held
+                    delta_prompt = f"{no_tools_note}\n\n{request['prompt_delta']}{cur_media_note}"
                     resume_budget = _next_attempt_timeout()
-                    if timeout_seconds >= _MIN_ATTEMPT_SECONDS * 2.5:
-                        resume_budget = min(resume_budget, max(_MIN_ATTEMPT_SECONDS, timeout_seconds * 0.6))
+                    if resume_budget >= _MIN_ATTEMPT_SECONDS * 2.5:
+                        resume_budget = min(resume_budget, max(_MIN_ATTEMPT_SECONDS, resume_budget * 0.6))
                     try:
-                        out = _run_json_envelope_once(
+                        attempt = _run_json_envelope_once(
                             agy_bin=agy_bin,
                             prompt_text=delta_prompt,
-                            cwd=ask_cwd,
+                            cwd=cwd,
                             model=active_model,
                             effort=active_effort,
                             json_schema=None,
                             timeout_seconds=resume_budget,
                             env=env,
-                            conversation_id=resumed["conversation_id"],
+                            conversation_id=conv_entry["conversation_id"],
                             stop_event=stop_evt,
-                            allow_read_file=bool(media_note),
+                            allow_read_file=bool(cur_media_note),
                         )
                     except TimeoutError as exc:
-                        forget_conversation(lookup_key, env)
+                        forget_conversation(conv_key, env)
                         lease_held = False
                         raw_partial = getattr(exc, "partial_usage", None)
                         if isinstance(raw_partial, Mapping) and any(raw_partial.values()):
                             timed_out_delta, _, _, _ = _compute_conversation_turn_delta(
                                 turn_usage=dict(raw_partial),
                                 step_usage_sum={},
-                                cur_num_turns=int(resumed["turns"]) + 1,
-                                base_usage=resumed["usage"],
-                                base_turns=resumed["turns"],
+                                cur_num_turns=int(conv_entry["turns"]) + 1,
+                                base_usage=conv_entry["usage"],
+                                base_turns=conv_entry["turns"],
                                 had_resumed_conversation=True,
                             )
                             _merge_usage(failed_attempts_usage, timed_out_delta)
                             exc.partial_usage = {}  # type: ignore[attr-defined]
-                        resumed, out = None, None
                         if ask_deadline - time.monotonic() <= _MIN_ATTEMPT_SECONDS:
                             raise
-                    else:
-                        if not out["ok"]:
-                            forget_conversation(lookup_key, env)
-                            lease_held = False
-                            failed_delta, _, _, _ = _compute_conversation_turn_delta(
-                                turn_usage=out["usage"],
-                                step_usage_sum={},
-                                cur_num_turns=int(out.get("num_turns") or 0),
-                                base_usage=resumed["usage"],
-                                base_turns=resumed["turns"],
-                                had_resumed_conversation=True,
-                            )
-                            _merge_usage(failed_attempts_usage, failed_delta)
-                            resumed, out = None, None
+                        return None
+                    if not attempt["ok"]:
+                        forget_conversation(conv_key, env)
+                        lease_held = False
+                        failed_delta, _, _, _ = _compute_conversation_turn_delta(
+                            turn_usage=attempt["usage"],
+                            step_usage_sum={},
+                            cur_num_turns=int(attempt.get("num_turns") or 0),
+                            base_usage=conv_entry["usage"],
+                            base_turns=conv_entry["turns"],
+                            had_resumed_conversation=True,
+                        )
+                        _merge_usage(failed_attempts_usage, failed_delta)
+                        return None
+                    return attempt
+
+                if resumed is not None and lookup_key:
+                    out = _try_resume_ask(lookup_key, resumed, ask_cwd, media_note)
+                    if out is None:
+                        resumed = None
                 if out is None:
+                    if minimal_agent_supported:
+                        active_agent = _stage_ask_minimal_agent(
+                            active_cwd, allow_read_file=bool(active_media_note), read_tool=media_read_tool
+                        )
                     out = _run_json_envelope_once(
                         agy_bin=agy_bin,
                         prompt_text=effective_full_prompt,
-                        cwd=ask_cwd,
+                        cwd=active_cwd,
                         model=active_model,
                         effort=active_effort,
                         json_schema=None,
                         timeout_seconds=_next_attempt_timeout(),
                         env=env,
                         stop_event=stop_evt,
-                        allow_read_file=bool(media_note),
+                        allow_read_file=bool(active_media_note),
+                        agent=active_agent,
                     )
+                    if (
+                        not out["ok"]
+                        and active_agent
+                        and int(out.get("num_turns") or 0) == 0
+                        and _is_unknown_agent_error(str(out.get("error") or ""), active_agent)
+                    ):
+                        _note_minimal_agent_rejected(agy_bin, env=env)
+                        if ask_deadline - time.monotonic() > _MIN_ATTEMPT_SECONDS:
+                            _merge_usage(failed_attempts_usage, out["usage"])
+                            active_agent = None
+                            fallback_triggered = True
+                            fallback_key = _ask_resume_key(
+                                request, active_model, active_effort, sys_inst, env, agent_name=None
+                            )
+                            fallback_cwd = (
+                                str(conversation_workspace_dir(fallback_key, env)) if fallback_key else temp_cwd
+                            )
+                            if fallback_cwd != active_cwd:
+                                active_cwd = fallback_cwd
+                                active_media_note = _write_decoded_ask_media_parts(active_cwd, decoded_media)
+                                if active_media_note:
+                                    staged_media_cwds.add(active_cwd)
+                                effective_full_prompt = (
+                                    f"{full_prompt}{active_media_note}" if active_media_note else full_prompt
+                                )
+                            fallback_out: dict[str, Any] | None = None
+                            fallback_resumed = lookup_conversation(fallback_key, env) if fallback_key else None
+                            if fallback_resumed is not None and fallback_key:
+                                lookup_key = fallback_key
+                                lease_held = True
+                                requested_agent = None
+                                fallback_out = _try_resume_ask(
+                                    fallback_key, fallback_resumed, active_cwd, active_media_note
+                                )
+                                if fallback_out is not None:
+                                    resumed = fallback_resumed
+                            if fallback_out is not None:
+                                out = fallback_out
+                            else:
+                                out = _run_json_envelope_once(
+                                    agy_bin=agy_bin,
+                                    prompt_text=effective_full_prompt,
+                                    cwd=active_cwd,
+                                    model=active_model,
+                                    effort=active_effort,
+                                    json_schema=None,
+                                    timeout_seconds=_next_attempt_timeout(),
+                                    env=env,
+                                    stop_event=stop_evt,
+                                    allow_read_file=bool(active_media_note),
+                                )
                 seen_ask_states: set[tuple[str, str | None]] = {(active_model, active_effort)}
                 for _retry_idx in range(2):
                     if out["ok"] or resumed is not None:
@@ -4407,18 +4711,19 @@ def run_agy_cli_ask(request: dict[str, Any]) -> dict[str, Any]:
                     out = _run_json_envelope_once(
                         agy_bin=agy_bin,
                         prompt_text=effective_full_prompt,
-                        cwd=ask_cwd,
+                        cwd=active_cwd,
                         model=active_model,
                         effort=active_effort,
                         json_schema=None,
                         timeout_seconds=_next_attempt_timeout(),
                         env=env,
                         stop_event=stop_evt,
-                        allow_read_file=bool(media_note),
+                        allow_read_file=bool(active_media_note),
+                        agent=active_agent,
                     )
             finally:
-                if media_note:
-                    shutil.rmtree(Path(ask_cwd) / ".agy_media", ignore_errors=True)
+                for staged_cwd in staged_media_cwds:
+                    shutil.rmtree(Path(staged_cwd) / ".agy_media", ignore_errors=True)
 
         if not out["ok"]:
             err_msg = str(out["error"])
@@ -4448,9 +4753,15 @@ def run_agy_cli_ask(request: dict[str, Any]) -> dict[str, Any]:
             )
         _merge_usage(turn_usage, failed_attempts_usage)
 
+        effective_conv_agent = requested_agent if resumed is not None else active_agent
         conversation_id = out.get("conversation_id") or (resumed["conversation_id"] if resumed else None)
-        store_key = _ask_resume_key(request, active_model, active_effort, sys_inst, env)
-        if store_key and conversation_id:
+        store_key = _ask_resume_key(
+            request, active_model, active_effort, sys_inst, env, agent_name=effective_conv_agent
+        )
+        should_remember = effective_conv_agent == requested_agent or (
+            fallback_triggered and effective_conv_agent is None
+        )
+        if store_key and conversation_id and should_remember:
             remember_conversation(
                 store_key, str(conversation_id), turns=cumulative_turns, usage=cumulative_usage, env=env
             )
@@ -4464,6 +4775,7 @@ def run_agy_cli_ask(request: dict[str, Any]) -> dict[str, Any]:
             "agy_conversation_id": conversation_id,
             "resumed_conversation": resumed is not None,
             "settings_enforced": bool(out.get("settings_enforced")),
+            "minimal_agent": effective_conv_agent,
         }
     except TimeoutError as exc:
         merged_partial = convert_agy_usage_to_vertex(None)

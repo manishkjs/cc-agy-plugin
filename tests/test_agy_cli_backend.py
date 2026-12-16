@@ -25,6 +25,7 @@ from server.agy_cli import (
     _BINARY_PROBE_CACHE,
     _MODEL_FALLBACK_CACHE,
     _VERSION_PROBE_CACHE,
+    _MINIMAL_AGENT_REJECTED_UNTIL,
     build_agy_subprocess_env,
     convert_agy_usage_to_vertex,
     ensure_agy_cli_installed,
@@ -117,11 +118,13 @@ def _clear_agy_caches():
     _BINARY_PROBE_CACHE.clear()
     _BINARY_CAPS_CACHE.clear()
     _VERSION_PROBE_CACHE.clear()
+    _MINIMAL_AGENT_REJECTED_UNTIL.clear()
     _MODEL_FALLBACK_CACHE.clear()
     yield
     _BINARY_PROBE_CACHE.clear()
     _BINARY_CAPS_CACHE.clear()
     _VERSION_PROBE_CACHE.clear()
+    _MINIMAL_AGENT_REJECTED_UNTIL.clear()
     _MODEL_FALLBACK_CACHE.clear()
 
 
