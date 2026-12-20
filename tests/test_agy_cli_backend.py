@@ -214,6 +214,45 @@ class TestInstallAgyCliScript:
         assert "SHA-512 mismatch" in proc.stderr
         assert not (target_dir / "agy").exists()
 
+    def test_installer_honors_manifest_url_env_and_explains_rolling_version_mismatch(self, tmp_path: Path):
+        archive = tmp_path / "good.tar.gz"
+        fake_agy = b"#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo 'Antigravity CLI --output-format'; exit 0; fi\necho 1.6.1\n"
+        self._build_tar_gz(archive, [("agy", fake_agy, "file")])
+        sha512 = hashlib.sha512(archive.read_bytes()).hexdigest()
+        manifest = tmp_path / "manifest.json"
+        manifest.write_text(
+            json.dumps({"version": "1.6.1", "url": archive.as_uri(), "sha512": sha512}),
+            encoding="utf-8",
+        )
+        target_dir = tmp_path / "out-env"
+        proc_ok = subprocess.run(
+            ["bash", str(INSTALL_SCRIPT), "--target-dir", str(target_dir), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={
+                **os.environ,
+                "CC_AGY_CLI_PLATFORM": "linux_amd64",
+                "CC_AGY_CLI_MANIFEST_URL": f"  {manifest.as_uri()}  ",
+            },
+        )
+        assert proc_ok.returncode == 0, proc_ok.stderr
+        assert (target_dir / "agy").is_file()
+
+        proc_pin = subprocess.run(
+            ["bash", str(INSTALL_SCRIPT), "--target-dir", str(tmp_path / "out-pin"), "--version", "1.5.31"],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={
+                **os.environ,
+                "CC_AGY_CLI_PLATFORM": "linux_amd64",
+                "CC_AGY_CLI_MANIFEST_URL": f"  {manifest.as_uri()}  ",
+            },
+        )
+        assert proc_pin.returncode != 0
+        assert "CC_AGY_CLI_MANIFEST_URL" in proc_pin.stderr
+
     def test_tar_path_traversal_and_symlink_rejected(self, tmp_path: Path):
         traversal_archive = tmp_path / "traversal.tar.gz"
         sha_trav = self._build_tar_gz(traversal_archive, [("../escaped_agy", b"#!/bin/sh\n", "file")])

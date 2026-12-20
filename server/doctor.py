@@ -910,9 +910,15 @@ def format_doctor_human(report: Mapping[str, Any]) -> str:
         if agy_cli.get("pinned_version"):
             ver_str = f"{ver_str} (pinned={agy_cli['pinned_version']})"
         tier_str = f", tier={agy_cli['tier_id']}" if agy_cli.get("tier_id") else ""
+        seat_proj = agy_cli.get("enterprise_project") or agy_cli.get("companion_project")
+        proj_str = f", project={seat_proj}" if seat_proj else ""
+        cred_src = str(agy_cli.get("credential_source") or "")
+        cred_kind = cred_src.split(":", 1)[0] if cred_src else ""
+        cred_str = f", source={cred_kind}" if cred_kind else ""
         lines.append(
             f"  AGY CLI:        bin={agy_cli.get('agy_bin') or 'missing'}, version={ver_str}, "
-            f"signed_in={agy_cli.get('auth_configured')}{tier_str}, "
+            f"signed_in={agy_cli.get('auth_configured')}{tier_str}{proj_str}, "
+            f"verified_enterprise={bool(agy_cli.get('tier_verified_enterprise'))}{cred_str}, "
             f"sandbox={sbx.get('backend') or 'agy --sandbox'} (mode={sbx.get('mode') or 'auto'})"
         )
         lines.append(

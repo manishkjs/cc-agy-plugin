@@ -27,6 +27,53 @@ from server.prewalk import evaluate_acp_permission_policy, extract_edit_path_fro
 
 ACP_PROTOCOL_VERSION = 1
 CLI_PROTOCOLS = ("stream-json", "acp")
+ACP_OAUTH_METHOD_PREFERENCE: tuple[str, ...] = ("oauth-business", "oauth-personal")
+
+
+def extract_acp_auth_methods(initialize_result: Mapping[str, Any] | None) -> list[str] | None:
+    """Extract advertised auth method IDs from an ACP `initialize` result.
+
+    Returns:
+        A list of non-empty method IDs when `authMethods` is present as a list (which may be
+        empty if the server intentionally advertises no methods), or `None` when `authMethods`
+        is omitted or not a list.
+    """
+    if not isinstance(initialize_result, Mapping):
+        return None
+    raw = initialize_result.get("authMethods")
+    if not isinstance(raw, list):
+        return None
+    methods: list[str] = []
+    for entry in raw:
+        method_id = ""
+        if isinstance(entry, str):
+            method_id = entry.strip()
+        elif isinstance(entry, Mapping):
+            raw_id = entry.get("id")
+            if isinstance(raw_id, str):
+                method_id = raw_id.strip()
+        if method_id and method_id not in methods:
+            methods.append(method_id)
+    return methods
+
+
+def select_acp_oauth_method(auth_methods: Sequence[str] | None) -> str | None:
+    """Select the Google browser OAuth `methodId` advertised by `agy acp`.
+
+    Older `agy` builds advertise `oauth-business` for Gemini Enterprise sign-in; `agy` 1.6.1+
+    unifies Google sign-in under `oauth-personal` ("Continue with Google") and rejects
+    `oauth-business`. When `auth_methods` is `None` (omitted by a minimal/legacy server),
+    falls back to `oauth-business`. When `auth_methods` is explicitly provided (including `[]`)
+    without any supported Google OAuth method, returns `None` instead of guessing an
+    incompatible method such as `agent-platform` (ADC) or `gemini-api-key`.
+    """
+    if auth_methods is None:
+        return "oauth-business"
+    advertised = {str(m).strip() for m in auth_methods if str(m).strip()}
+    for candidate in ACP_OAUTH_METHOD_PREFERENCE:
+        if candidate in advertised:
+            return candidate
+    return None
 
 _ACP_UPSTREAM_API_ERROR_RE = re.compile(
     r"^\s*(?:⚠\s*|Warning:\s*|Error:\s*)?"
@@ -485,16 +532,14 @@ def probe_agy_acp_capabilities(
                 res = msg.get("result") if isinstance(msg.get("result"), dict) else {}
                 agent_info = res.get("agentInfo") if isinstance(res.get("agentInfo"), dict) else {}
                 caps = res.get("agentCapabilities") if isinstance(res.get("agentCapabilities"), dict) else {}
-                auth_methods = res.get("authMethods") if isinstance(res.get("authMethods"), list) else []
+                auth_methods = extract_acp_auth_methods(res) or []
                 return {
                     "supported": True,
                     "protocol_version": res.get("protocolVersion", ACP_PROTOCOL_VERSION),
                     "agent_name": agent_info.get("name"),
                     "agent_version": agent_info.get("version"),
                     "capabilities": caps,
-                    "auth_methods": [
-                        m.get("id") for m in auth_methods if isinstance(m, dict) and m.get("id")
-                    ],
+                    "auth_methods": auth_methods,
                 }
     finally:
         if proc.stdin is not None:

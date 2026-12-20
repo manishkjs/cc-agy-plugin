@@ -9,7 +9,7 @@ set -euo pipefail
 DOWNLOAD_BASE_URL="${CC_AGY_UPDATER_BASE_URL:-https://antigravity-cli-auto-updater-974169037036.us-central1.run.app}"
 DEFAULT_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 TARGET_DIR="${CC_AGY_CLI_INSTALL_DIR:-$DEFAULT_DATA_HOME/cc-agy-plugin/bin}"
-MANIFEST_URL=""
+MANIFEST_URL="${CC_AGY_CLI_MANIFEST_URL:-}"
 PINNED_VERSION="${CC_AGY_CLI_VERSION:-}"
 PINNED_SHA512="${CC_AGY_CLI_SHA512:-}"
 CONFIGURE_SHELL=0
@@ -21,8 +21,10 @@ Usage: install_agy_cli.sh [options]
 
 Options:
   --target-dir <dir>     Install directory for `agy` (default: ~/.local/share/cc-agy-plugin/bin)
-  --manifest-url <url>   Override release manifest URL (default: official auto-updater)
-  --version <ver>        Require exact manifest version (or set CC_AGY_CLI_VERSION)
+  --manifest-url <url>   Override release manifest URL (or set CC_AGY_CLI_MANIFEST_URL)
+  --version <ver>        Require exact manifest version (or set CC_AGY_CLI_VERSION;
+                         Google's public manifest serves rolling latest, so pair older
+                         pins with --manifest-url / CC_AGY_CLI_MANIFEST_URL)
   --sha512 <hex128>      Require exact SHA-512 archive digest (or set CC_AGY_CLI_SHA512)
   --configure-shell      Run `agy install` after placement to update shell PATH/aliases
   --json                 Print machine-readable JSON summary to stdout
@@ -157,6 +159,8 @@ detect_platform() {
 }
 
 PLATFORM="$(detect_platform)"
+MANIFEST_URL="${MANIFEST_URL#"${MANIFEST_URL%%[![:space:]]*}"}"
+MANIFEST_URL="${MANIFEST_URL%"${MANIFEST_URL##*[![:space:]]}"}"
 if [[ -z "$MANIFEST_URL" ]]; then
   MANIFEST_URL="${DOWNLOAD_BASE_URL%/}/manifests/${PLATFORM}.json"
 fi
@@ -222,7 +226,11 @@ sha512 = str(data.get("sha512") or "").strip().lower()
 if not version or any(ord(ch) < 32 for ch in version):
     raise SystemExit("error: manifest missing valid 'version'")
 if pinned_version and version != pinned_version:
-    raise SystemExit(f"error: manifest version {version!r} does not match pinned version {pinned_version!r}")
+    raise SystemExit(
+        f"error: manifest version {version!r} does not match pinned version {pinned_version!r} "
+        "(Google's public agy manifest serves the rolling latest release; point --manifest-url or "
+        "CC_AGY_CLI_MANIFEST_URL at a pinned release manifest, or unset CC_AGY_CLI_VERSION)"
+    )
 if not url or any(ord(ch) <= 32 for ch in url):
     raise SystemExit("error: manifest 'url' contains invalid empty or control/whitespace characters")
 allowed_schemes = ("https://", "file://") + (("http://",) if allow_http else ())

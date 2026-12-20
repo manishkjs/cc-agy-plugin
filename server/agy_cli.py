@@ -116,9 +116,51 @@ _ALLOWED_SECRET_ENV_KEYS = frozenset({"ANTIGRAVITY_OAUTH_TOKEN"})
 
 # Gemini Enterprise seat tiers `agy` accepts in `BAICODE_USER_TIER` for Developer tools metrics.
 ENTERPRISE_USER_TIERS: frozenset[str] = frozenset({"gcp-ge-plus-tier", "gcp-ge-standard-tier"})
+KNOWN_CONSUMER_USER_TIERS: frozenset[str] = frozenset(
+    {
+        "free-tier",
+        "standard-tier",
+        "legacy-tier",
+        "g1-pro-tier",
+        "g1-ultra-tier",
+        "consumer",
+        "personal",
+        "individual",
+        "trial",
+    }
+)
 ENTERPRISE_LOCATIONS: frozenset[str] = frozenset({"global", "us", "eu"})
 DEFAULT_ENTERPRISE_LOCATION = "global"
 _HUMAN_ADC_TYPE = "authorized_user"
+
+
+_ENTERPRISE_TIER_WORD_RE = re.compile(r"(?:^|[-_\s])enterprise(?:$|[-_\s])")
+_NEGATED_ENTERPRISE_TIER_RE = re.compile(r"(?:^|[-_\s])(?:non|not|no)[-_\s]*enterprise(?:$|[-_\s])")
+
+
+def is_enterprise_tier_id(tier_id: Any) -> bool:
+    """Return True when `tier_id` identifies a licensed Gemini Enterprise tier."""
+    if not isinstance(tier_id, str):
+        return False
+    tier_l = tier_id.strip().lower()
+    if not tier_l or _NEGATED_ENTERPRISE_TIER_RE.search(tier_l):
+        return False
+    return bool(
+        tier_l in ENTERPRISE_USER_TIERS
+        or tier_l.startswith("gcp-ge-")
+        or tier_l.startswith("gcp-enterprise")
+        or _ENTERPRISE_TIER_WORD_RE.search(tier_l)
+    )
+
+
+def is_consumer_tier_id(tier_id: Any) -> bool:
+    """Return True when `tier_id` identifies a personal/consumer Google AI tier."""
+    if not isinstance(tier_id, str):
+        return False
+    tier_l = tier_id.strip().lower()
+    if not tier_l or is_enterprise_tier_id(tier_l):
+        return False
+    return tier_l in KNOWN_CONSUMER_USER_TIERS
 
 _EFFORT_SUFFIXES = frozenset({"low", "medium", "high", "xhigh", "max"})
 
@@ -840,32 +882,27 @@ def _read_onboarding_metadata_ext(config_dir: Path) -> tuple[bool, str | None, s
             comp_proj = str(raw_proj).strip() if isinstance(raw_proj, str) and str(raw_proj).strip() else None
             raw_tier = data.get("tierId")
             tier_id = str(raw_tier).strip() if isinstance(raw_tier, str) and str(raw_tier).strip() else None
-            ent_flag = bool(data.get("enterpriseOnboardingComplete"))
-            cons_flag = bool(data.get("consumerOnboardingComplete"))
+            ent_flag = data.get("enterpriseOnboardingComplete") is True
+            cons_flag = data.get("consumerOnboardingComplete") is True
             raw_prev_auth = data.get("previousAuthMethod")
             prev_auth = str(raw_prev_auth).strip().lower() if isinstance(raw_prev_auth, str) else ""
             is_business_auth = prev_auth in ("gcp", "wif", "adc", "gateway")
             if tier_id is None and (ent_flag or (is_business_auth and not cons_flag)):
                 tier_id = f"gcp-enterprise-{prev_auth}" if prev_auth and prev_auth != "gcp" else "gcp-enterprise"
             complete = any(
-                bool(data.get(flag_key))
+                data.get(flag_key) is True
                 for flag_key in (
                     "onboardingComplete",
                     "enterpriseOnboardingComplete",
                     "consumerOnboardingComplete",
                 )
             ) or bool(tier_id or comp_proj)
-            tier_l = (tier_id or "").lower()
             is_ge_tier = bool(
                 ent_flag
                 or (is_business_auth and not cons_flag)
-                or tier_l in ENTERPRISE_USER_TIERS
-                or tier_l.startswith("gcp-ge-")
-                or "enterprise" in tier_l
+                or is_enterprise_tier_id(tier_id)
             )
-            is_known_consumer_tier = bool(
-                tier_l in ("free-tier", "standard-tier", "legacy-tier", "consumer", "personal", "individual", "trial")
-            )
+            is_known_consumer_tier = is_consumer_tier_id(tier_id)
             consumer_only = bool(
                 not ent_flag
                 and not is_ge_tier
@@ -1420,12 +1457,9 @@ def inspect_agy_cli_offline(env: Mapping[str, str] | None = None) -> dict[str, A
     explicit_bin = _explicit_cli_bin_override(source)
     binary_found = agy_bin is not None
     seat_failure = enterprise_seat_failure(source)
-    tier_l = (tier_id or "").lower()
     tier_verified_enterprise = bool(
         seat["active"]
-        or tier_l in ENTERPRISE_USER_TIERS
-        or tier_l.startswith("gcp-ge-")
-        or "enterprise" in tier_l
+        or is_enterprise_tier_id(tier_id)
         or bool(companion_project)
     )
     would_unverified_tier_block = bool(
@@ -1857,6 +1891,11 @@ def ensure_agy_cli_installed(
         cmd.append("--configure-shell")
 
     run_env = dict(os.environ)
+    if env is not None:
+        # Callers passing an explicit isolated `env` must not inherit ambient installer pins.
+        for isolated_key in ("CC_AGY_CLI_MANIFEST_URL", "CC_AGY_CLI_VERSION", "CC_AGY_CLI_SHA512"):
+            if source.get(isolated_key) is None:
+                run_env.pop(isolated_key, None)
     run_env.update({k: str(v) for k, v in source.items() if v is not None})
     try:
         proc = subprocess.run(

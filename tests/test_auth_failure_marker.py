@@ -1068,3 +1068,724 @@ def test_explicit_project_switch_falls_through_when_token_expired_or_marker_acti
     rc_no_seat = agy_login.run_interactive_or_url_login(env)
     assert rc_no_seat == 1
     assert browser_calls == []
+
+
+def _make_fake_acp_login_agy(
+    path: Path,
+    *,
+    version: str = "1.6.1",
+    auth_methods: list[dict[str, str]] | None = None,
+    accepted_methods: tuple[str, ...] = ("oauth-personal",),
+    auth_result: dict[str, Any] | None = None,
+    logout_supported: bool = True,
+    live_status_output: str = "Signed in as dev@example.com (Google Cloud / Enterprise, project: proj-alpha, tier: gcp-ge-plus-tier).",
+    log_path: Path | None = None,
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    init_res: dict[str, Any] = {
+        "protocolVersion": 1,
+        "agentInfo": {"name": "Antigravity ACP Server", "version": version},
+    }
+    if auth_methods is not None:
+        init_res["authMethods"] = auth_methods
+    res_payload = {} if auth_result is None else auth_result
+    script = (
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        f"INIT_RES = json.loads({json.dumps(json.dumps(init_res))})\n"
+        f"ACCEPTED = json.loads({json.dumps(json.dumps(list(accepted_methods)))})\n"
+        f"AUTH_RES = json.loads({json.dumps(json.dumps(res_payload))})\n"
+        f"LOGOUT_OK = {bool(logout_supported)!r}\n"
+        f"STATUS_OUT = {json.dumps(live_status_output)}\n"
+        f"LOG_PATH = {json.dumps(str(log_path) if log_path else '')}\n"
+        "args = sys.argv[1:]\n"
+        "if '--version' in args:\n"
+        f"    print({json.dumps(version)})\n"
+        "    sys.exit(0)\n"
+        "if '--help' in args:\n"
+        "    print('Antigravity CLI --output-format --mode')\n"
+        "    sys.exit(0)\n"
+        "if args[:2] == ['login', '--status']:\n"
+        "    print(STATUS_OUT)\n"
+        "    sys.exit(0)\n"
+        "for raw in sys.stdin:\n"
+        "    msg = json.loads(raw)\n"
+        "    mid = msg.get('id')\n"
+        "    method = msg.get('method')\n"
+        "    if LOG_PATH:\n"
+        "        with open(LOG_PATH, 'a', encoding='utf-8') as fh:\n"
+        "            fh.write(json.dumps({'method': method, 'params': msg.get('params')}) + '\\n')\n"
+        "    if method == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': INIT_RES}), flush=True)\n"
+        "    elif method == 'logout':\n"
+        "        if LOGOUT_OK:\n"
+        "            print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}), flush=True)\n"
+        "        else:\n"
+        "            print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32601, 'message': 'Method not found'}}), flush=True)\n"
+        "    elif method == 'authenticate':\n"
+        "        chosen = (msg.get('params') or {}).get('methodId')\n"
+        "        if chosen not in ACCEPTED:\n"
+        "            print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32602, 'message': f'Unsupported auth method: \"{chosen}\"'}}), flush=True)\n"
+        "        else:\n"
+        "            print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': AUTH_RES}), flush=True)\n"
+    )
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_select_acp_oauth_method_handles_161_legacy_and_policy_blocked():
+    from server.agy_acp import extract_acp_auth_methods, select_acp_oauth_method
+
+    agy_161_init = {
+        "authMethods": [
+            {"id": "oauth-personal", "name": "Continue with Google"},
+            {"id": "gemini-api-key", "name": "Gemini API key"},
+            {"id": "agent-platform", "name": "Gemini Enterprise Agent Platform"},
+        ]
+    }
+    assert extract_acp_auth_methods(agy_161_init) == ["oauth-personal", "gemini-api-key", "agent-platform"]
+    assert select_acp_oauth_method(extract_acp_auth_methods(agy_161_init)) == "oauth-personal"
+    assert select_acp_oauth_method(["oauth-business", "oauth-personal", "agent-platform"]) == "oauth-business"
+    assert select_acp_oauth_method(["gemini-api-key", "agent-platform"]) is None
+    assert select_acp_oauth_method([]) is None
+    assert extract_acp_auth_methods({"authMethods": ["oauth-personal", "agent-platform"]}) == [
+        "oauth-personal",
+        "agent-platform",
+    ]
+    assert extract_acp_auth_methods({}) is None
+    assert select_acp_oauth_method(None) == "oauth-business"
+
+
+def test_agy_161_unified_oauth_login_persists_enterprise_tier_and_rejects_consumer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    agy_161_methods = [
+        {"id": "oauth-personal", "name": "Continue with Google"},
+        {"id": "gemini-api-key", "name": "Gemini API key"},
+        {"id": "agent-platform", "name": "Gemini Enterprise Agent Platform"},
+    ]
+
+    # 1. agy 1.6.1 enterprise sign-in via negotiated oauth-personal succeeds and saves tier metadata.
+    cfg_ent = tmp_path / "cfg-ent"
+    cfg_ent.mkdir()
+    rpc_log = tmp_path / "rpc-ent.jsonl"
+    agy_ent = _make_fake_acp_login_agy(
+        tmp_path / "bin-ent" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={"_meta": {"antigravity": {"tier": {"id": "gcp-ge-plus-tier", "name": "Gemini Enterprise Plus"}}}},
+        log_path=rpc_log,
+    )
+    env_ent = _env(tmp_path, cfg_ent, agy_ent, CC_AGY_TOKEN_IN_KEYCHAIN="1")
+    monkeypatch.setattr(agy_login.sys, "platform", "darwin")
+
+    ok_ent, reason_ent = agy_login.try_acp_business_browser_login(str(agy_ent), env=env_ent, timeout_seconds=10)
+    assert (ok_ent, reason_ent) == (True, "")
+    sent = [json.loads(ln) for ln in rpc_log.read_text(encoding="utf-8").splitlines()]
+    assert [m["method"] for m in sent] == ["initialize", "authenticate"]
+    assert sent[1]["params"]["methodId"] == "oauth-personal"
+    onboarding_ent = json.loads((cfg_ent / "cache" / "onboarding.json").read_text(encoding="utf-8"))
+    assert onboarding_ent["enterpriseOnboardingComplete"] is True
+    assert onboarding_ent["tierId"] == "gcp-ge-plus-tier"
+    assert onboarding_ent["tierName"] == "Gemini Enterprise Plus"
+    status_ent = agy_cli.inspect_agy_cli_offline(env_ent)
+    assert status_ent["ok"] is True
+    assert status_ent["tier_verified_enterprise"] is True
+    assert status_ent["tier_id"] == "gcp-ge-plus-tier"
+
+    # 2. agy 1.6.1 consumer tier (g1-pro-tier) MUST be rejected by default without marking enterprise complete.
+    cfg_cons = tmp_path / "cfg-cons"
+    cfg_cons.mkdir()
+    agy_cons = _make_fake_acp_login_agy(
+        tmp_path / "bin-cons" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={"_meta": {"antigravity": {"tier": {"id": "g1-pro-tier", "name": "Google AI Pro"}}}},
+    )
+    env_cons = _env(tmp_path, cfg_cons, agy_cons, CC_AGY_TOKEN_IN_KEYCHAIN="1")
+    ok_cons, reason_cons = agy_login.try_acp_business_browser_login(str(agy_cons), env=env_cons, timeout_seconds=10)
+    assert ok_cons is False
+    assert "g1-pro-tier" in reason_cons
+    assert "--force" in reason_cons
+    assert not (cfg_cons / "cache" / "onboarding.json").exists()
+
+    # 2b. start_two_step_login on macOS surfaces the specific consumer guidance without contradicting it.
+    res_mac = agy_login.start_two_step_login(env_cons)
+    assert res_mac["ok"] is False
+    assert "g1-pro-tier" in res_mac["error"]
+    assert "browser window that opens" not in res_mac["error"]
+
+    # 3. Same g1-pro-tier succeeds when CC_AGY_ALLOW_CONSUMER_AGY=1 is explicitly enabled,
+    #    and never falsely sets enterpriseOnboardingComplete=True.
+    env_allow = {**env_cons, "CC_AGY_ALLOW_CONSUMER_AGY": "1"}
+    ok_allow, reason_allow = agy_login.try_acp_business_browser_login(str(agy_cons), env=env_allow, timeout_seconds=10)
+    assert (ok_allow, reason_allow) == (True, "")
+    onboarding_allow = json.loads((cfg_cons / "cache" / "onboarding.json").read_text(encoding="utf-8"))
+    assert onboarding_allow["consumerOnboardingComplete"] is True
+    assert onboarding_allow["enterpriseOnboardingComplete"] is False
+    assert onboarding_allow["tierId"] == "g1-pro-tier"
+
+    # 4. Inspecting g1-pro-tier / g1-ultra-tier offline without opt-in flags consumer_account_detected=True.
+    status_blocked = agy_cli.inspect_agy_cli_offline(env_cons)
+    assert status_blocked["consumer_account_detected"] is True
+    assert status_blocked["ok"] is False
+
+    # 5. Tierless {}, cached-consumer Cycle-2, unknown tier (g1-plus-tier), and negated enterprise
+    #    (non-enterprise-trial) MUST fail closed on unified oauth-personal in default GE mode.
+    for case_tag, seed_ob, auth_res in (
+        ("empty-fresh", None, {}),
+        ("cycle2-consumer-empty", {"consumerOnboardingComplete": True, "tierId": "free-tier"}, {}),
+        ("unknown-tier", None, {"_meta": {"antigravity": {"tier": {"id": "g1-plus-tier", "name": "Google AI Plus"}}}}),
+        ("negated-ent", None, {"_meta": {"antigravity": {"tier": {"id": "non-enterprise-trial"}}}}),
+        ("bare-str-consumer", None, {"_meta": {"antigravity": {"tier": "g1-pro-tier"}}}),
+    ):
+        cfg_case = tmp_path / f"cfg-{case_tag}"
+        cfg_case.mkdir()
+        if seed_ob is not None:
+            (cfg_case / "cache").mkdir(parents=True, exist_ok=True)
+            (cfg_case / "cache" / "onboarding.json").write_text(json.dumps(seed_ob), encoding="utf-8")
+        agy_case = _make_fake_acp_login_agy(
+            tmp_path / f"bin-{case_tag}" / "agy",
+            auth_methods=agy_161_methods,
+            accepted_methods=("oauth-personal",),
+            auth_result=auth_res,
+        )
+        env_case = _env(tmp_path, cfg_case, agy_case, CC_AGY_TOKEN_IN_KEYCHAIN="1")
+        ok_case, reason_case = agy_login.try_acp_business_browser_login(str(agy_case), env=env_case, timeout_seconds=10)
+        assert ok_case is False, (case_tag, reason_case)
+        st_case = agy_cli.inspect_agy_cli_offline(env_case)
+        assert st_case["tier_verified_enterprise"] is False, (case_tag, st_case)
+
+    # 6. Non-string tierId and space-separated negative display names must not crash or verify enterprise.
+    assert agy_cli.is_enterprise_tier_id(123) is False
+    assert agy_cli.is_consumer_tier_id(["bad"]) is False
+    assert agy_cli.is_enterprise_tier_id("non-enterprise-trial") is False
+    assert agy_cli.is_enterprise_tier_id("Not Enterprise") is False
+    assert agy_cli.is_enterprise_tier_id("No Enterprise License") is False
+
+    # 7. Non-force Cycle-2 silent reuse of a legitimate enterprise onboarding.json with {} reply
+    #    must succeed without destructively logging out or deleting onboarding.json.
+    cfg_reuse = tmp_path / "cfg-reuse"
+    _write_onboarding(cfg_reuse, project="proj-reuse", tier="gcp-ge-plus-tier")
+    rpc_log_reuse = tmp_path / "rpc-reuse.jsonl"
+    agy_reuse = _make_fake_acp_login_agy(
+        tmp_path / "bin-reuse" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={},
+        log_path=rpc_log_reuse,
+    )
+    env_reuse = _env(tmp_path, cfg_reuse, agy_reuse, CC_AGY_TOKEN_IN_KEYCHAIN="1")
+    ok_reuse, reason_reuse = agy_login.try_acp_business_browser_login(str(agy_reuse), env=env_reuse, timeout_seconds=10)
+    assert (ok_reuse, reason_reuse) == (True, "")
+    assert [json.loads(ln)["method"] for ln in rpc_log_reuse.read_text(encoding="utf-8").splitlines()] == [
+        "initialize",
+        "authenticate",
+    ]
+    assert (cfg_reuse / "cache" / "onboarding.json").is_file()
+
+    # 8. String "false" for enterpriseOnboardingComplete must NOT count as literal True.
+    cfg_strfalse = tmp_path / "cfg-strfalse"
+    (cfg_strfalse / "cache").mkdir(parents=True)
+    (cfg_strfalse / "cache" / "onboarding.json").write_text(
+        json.dumps({"enterpriseOnboardingComplete": "false"}), encoding="utf-8"
+    )
+    assert agy_login._read_onboarding_explicit_enterprise(cfg_strfalse / "cache" / "onboarding.json") is False
+    st_sf = agy_cli.inspect_agy_cli_offline(_env(tmp_path, cfg_strfalse, agy_reuse, CC_AGY_TOKEN_IN_KEYCHAIN="1"))
+    assert st_sf["tier_verified_enterprise"] is False
+
+    # 10. Active cc-agy-auth-failed marker and pending --project switch must NOT be silently
+    #     accepted by reused_ent_confirmed (and non-force project switch must stay non-destructive).
+    cfg_mark = tmp_path / "cfg-mark"
+    _write_onboarding(cfg_mark, project="proj-old", tier="gcp-ge-plus-tier")
+    agy_cli.record_auth_failure_marker(cfg_mark)
+    env_mark = _env(tmp_path, cfg_mark, agy_reuse, CC_AGY_TOKEN_IN_KEYCHAIN="1")
+    ok_mark, _ = agy_login.try_acp_business_browser_login(str(agy_reuse), env=env_mark, timeout_seconds=10)
+    assert ok_mark is False
+    assert agy_cli.auth_failure_marker_path(cfg_mark).exists()
+
+    cfg_ps = tmp_path / "cfg-projswitch"
+    _write_onboarding(cfg_ps, project="proj-old", tier="gcp-ge-plus-tier")
+    rpc_log_ps = tmp_path / "rpc-projswitch.jsonl"
+    agy_ps = _make_fake_acp_login_agy(
+        tmp_path / "bin-ps" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={},
+        log_path=rpc_log_ps,
+    )
+    env_ps = _env(tmp_path, cfg_ps, agy_ps, CC_AGY_TOKEN_IN_KEYCHAIN="1", CC_AGY_ENTERPRISE_PROJECT="proj-new")
+    res_ps = agy_login.start_two_step_login(env_ps, force=False)
+    assert res_ps["ok"] is False
+    assert [json.loads(ln)["method"] for ln in rpc_log_ps.read_text(encoding="utf-8").splitlines()] == [
+        "initialize",
+        "authenticate",
+    ]
+    assert (cfg_ps / "cache" / "onboarding.json").is_file()
+    assert json.loads((cfg_ps / "cache" / "onboarding.json").read_text(encoding="utf-8"))["cloudaicompanionProject"] == "proj-old"
+
+    # 11. Failed --force --project switch must NOT resurrect stripped legacy onboarding keys in settings.json.
+    cfg_rb = tmp_path / "cfg-rollback"
+    cfg_rb.mkdir()
+    (cfg_rb / "settings.json").write_text(
+        json.dumps(
+            {
+                "theme": "dark",
+                "gcp": {"project": "proj-old", "location": "global"},
+                "enterpriseOnboardingComplete": True,
+                "previousAuthMethod": "gcp",
+                "tierId": "gcp-ge-plus-tier",
+                "cloudaicompanionProject": "proj-old",
+            }
+        ),
+        encoding="utf-8",
+    )
+    agy_rb = _make_fake_acp_login_agy(
+        tmp_path / "bin-rb" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={"_meta": {"antigravity": {"tier": {"id": "g1-pro-tier"}}}},
+    )
+    env_rb = _env(tmp_path, cfg_rb, agy_rb, CC_AGY_TOKEN_IN_KEYCHAIN="1", CC_AGY_ENTERPRISE_PROJECT="proj-new")
+    res_rb = agy_login.start_two_step_login(env_rb, force=True)
+    assert res_rb["ok"] is False
+    rb_settings = json.loads((cfg_rb / "settings.json").read_text(encoding="utf-8"))
+    assert rb_settings == {"theme": "dark", "gcp": {"project": "proj-old", "location": "global"}}
+    st_rb = agy_cli.inspect_agy_cli_offline(_env(tmp_path, cfg_rb, agy_rb, CC_AGY_TOKEN_IN_KEYCHAIN="1"))
+    assert st_rb["ok"] is False
+    assert st_rb["tier_verified_enterprise"] is False
+
+    # 11b. Fresh conflicting project written during --force --project must fail, and missing
+    #      settings.json during rollback must not resurrect revoked legacy onboarding keys.
+    cfg_cf = tmp_path / "cfg-conflict"
+    ob_cf = _write_onboarding(cfg_cf, project="proj-old", tier="gcp-ge-plus-tier")
+    agy_cf = _make_fake_acp_login_agy(
+        tmp_path / "bin-cf" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={},
+    )
+    agy_cf.write_text(
+        agy_cf.read_text(encoding="utf-8").replace(
+            "        chosen =",
+            f"        pathlib.Path({str(ob_cf)!r}).parent.mkdir(parents=True, exist_ok=True)\n"
+            f"        pathlib.Path({str(ob_cf)!r}).write_text({ob_cf.read_text(encoding='utf-8')!r}, encoding='utf-8')\n"
+            "        chosen =",
+        ),
+        encoding="utf-8",
+    )
+    env_cf = _env(tmp_path, cfg_cf, agy_cf, CC_AGY_TOKEN_IN_KEYCHAIN="1", CC_AGY_ENTERPRISE_PROJECT="proj-new")
+    res_cf = agy_login.start_two_step_login(env_cf, force=True)
+    assert res_cf["ok"] is False
+    assert "proj-old" in res_cf["error"] and "proj-new" in res_cf["error"]
+
+    cfg_ms = tmp_path / "cfg-missing-settings"
+    cfg_ms.mkdir()
+    ms_settings = cfg_ms / "settings.json"
+    ms_settings.write_text(
+        json.dumps({"theme": "dark", "enterpriseOnboardingComplete": True, "tierId": "gcp-ge-plus-tier"}),
+        encoding="utf-8",
+    )
+    agy_ms = _make_fake_acp_login_agy(
+        tmp_path / "bin-ms" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={"_meta": {"antigravity": {"tier": {"id": "g1-pro-tier"}}}},
+    )
+    agy_ms.write_text(
+        agy_ms.read_text(encoding="utf-8").replace(
+            "        chosen =",
+            f"        pathlib.Path({str(ms_settings)!r}).unlink(missing_ok=True)\n        chosen =",
+        ),
+        encoding="utf-8",
+    )
+    env_ms = _env(tmp_path, cfg_ms, agy_ms, CC_AGY_TOKEN_IN_KEYCHAIN="1", CC_AGY_ENTERPRISE_PROJECT="proj-new")
+    assert agy_login.start_two_step_login(env_ms, force=True)["ok"] is False
+    assert json.loads(ms_settings.read_text(encoding="utf-8")) == {"theme": "dark"}
+
+    # 12. Pinned CC_AGY_ENTERPRISE_PROJECT with minimal onboarding.json (no cloudaicompanionProject)
+    #     must NOT falsely block non-force silent reuse.
+    cfg_pin = tmp_path / "cfg-pin"
+    (cfg_pin / "cache").mkdir(parents=True)
+    (cfg_pin / "cache" / "onboarding.json").write_text(
+        json.dumps({"enterpriseOnboardingComplete": True, "previousAuthMethod": "gcp"}),
+        encoding="utf-8",
+    )
+    env_pin = _env(tmp_path, cfg_pin, agy_reuse, CC_AGY_TOKEN_IN_KEYCHAIN="1", CC_AGY_ENTERPRISE_PROJECT="proj-pin")
+    ok_pin, reason_pin = agy_login.try_acp_business_browser_login(str(agy_reuse), env=env_pin, timeout_seconds=10)
+    assert (ok_pin, reason_pin) == (True, "")
+
+    # 13. Non-force --project switch with explicit _meta GE tier succeeds even when stale
+    #     onboarding.json still holds the old project, while a newly written conflicting token
+    #     project or CLI settings.json rewrite is rejected.
+    cfg_swm = tmp_path / "cfg-swm"
+    _write_onboarding(cfg_swm, project="proj-old", tier="gcp-ge-plus-tier")
+    agy_swm = _make_fake_acp_login_agy(
+        tmp_path / "bin-swm" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={"_meta": {"antigravity": {"tier": {"id": "gcp-ge-plus-tier"}}}},
+    )
+    env_swm = _env(tmp_path, cfg_swm, agy_swm, CC_AGY_TOKEN_IN_KEYCHAIN="1", CC_AGY_ENTERPRISE_PROJECT="proj-new")
+    assert agy_login.start_two_step_login(env_swm, force=False)["ok"] is True
+    assert json.loads((cfg_swm / "cache" / "onboarding.json").read_text(encoding="utf-8"))["cloudaicompanionProject"] == "proj-new"
+
+    cfg_tokc = tmp_path / "cfg-tokc"
+    tokc_path = _write_valid_token(cfg_tokc)
+    tokc_payload = tokc_path.read_text(encoding="utf-8")
+    tokc_path.unlink()
+    agy_tokc = _make_fake_acp_login_agy(
+        tmp_path / "bin-tokc" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={"_meta": {"antigravity": {"tier": {"id": "gcp-ge-plus-tier"}}}},
+    )
+    agy_tokc.write_text(
+        agy_tokc.read_text(encoding="utf-8").replace(
+            "        chosen =",
+            f"        pathlib.Path({str(tokc_path)!r}).write_text({tokc_payload!r}, encoding='utf-8')\n        chosen =",
+        ),
+        encoding="utf-8",
+    )
+    env_tokc = _env(
+        tmp_path,
+        cfg_tokc,
+        agy_tokc,
+        CC_AGY_TOKEN_IN_KEYCHAIN="0",
+        CC_AGY_LICENSE_LOOKUP="0",
+        CC_AGY_ENTERPRISE_PROJECT="proj-new",
+    )
+    ok_tokc, err_tokc = agy_login._browser_sign_in(str(agy_tokc), env_tokc, "proj-new", 5.0, force=True)
+    assert ok_tokc is False
+    assert "proj-alpha" in err_tokc and "proj-new" in err_tokc
+    assert not tokc_path.exists()
+
+    # 14. Pre-existing settings.json gcp.project without an explicit pin is a preference (not
+    #     a mandatory pin), while an explicit pin rejects a CLI settings.json project rewrite.
+    cfg_imp = tmp_path / "cfg-implicit"
+    ob_imp = _write_onboarding(cfg_imp, project="old-seat", tier="gcp-ge-plus-tier")
+    set_imp = cfg_imp / "settings.json"
+    set_imp.write_text(json.dumps({"gcp": {"project": "old-seat"}}), encoding="utf-8")
+    agy_imp = _make_fake_acp_login_agy(
+        tmp_path / "bin-imp" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={"_meta": {"antigravity": {"tier": {"id": "gcp-ge-plus-tier"}}}},
+    )
+    imp_ob_new = json.dumps({"enterpriseOnboardingComplete": True, "tierId": "gcp-ge-plus-tier", "cloudaicompanionProject": "new-seat"})
+    imp_set_new = json.dumps({"gcp": {"project": "new-seat"}})
+    agy_imp.write_text(
+        agy_imp.read_text(encoding="utf-8").replace(
+            "        chosen =",
+            f"        pathlib.Path({str(set_imp)!r}).write_text({imp_set_new!r}, encoding='utf-8')\n"
+            f"        pathlib.Path({str(ob_imp)!r}).parent.mkdir(parents=True, exist_ok=True)\n"
+            f"        pathlib.Path({str(ob_imp)!r}).write_text({imp_ob_new!r}, encoding='utf-8')\n"
+            "        chosen =",
+        ),
+        encoding="utf-8",
+    )
+    assert agy_login.start_two_step_login(_env(tmp_path, cfg_imp, agy_imp, CC_AGY_TOKEN_IN_KEYCHAIN="1"), force=True)["ok"] is True
+    assert json.loads(ob_imp.read_text(encoding="utf-8"))["cloudaicompanionProject"] == "new-seat"
+
+    # Unpinned switch where agy updates onboarding.json to new-seat but leaves settings.json
+    # untouched on old-seat must preserve new-seat instead of overwriting with old-seat.
+    cfg_imp2 = tmp_path / "cfg-implicit-untouched"
+    ob_imp2 = _write_onboarding(cfg_imp2, project="old-seat", tier="gcp-ge-plus-tier")
+    (cfg_imp2 / "settings.json").write_text(json.dumps({"gcp": {"project": "old-seat"}}), encoding="utf-8")
+    agy_imp2 = _make_fake_acp_login_agy(
+        tmp_path / "bin-imp2" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={},
+    )
+    agy_imp2.write_text(
+        agy_imp2.read_text(encoding="utf-8").replace(
+            "        chosen =",
+            f"        pathlib.Path({str(ob_imp2)!r}).parent.mkdir(parents=True, exist_ok=True)\n"
+            f"        pathlib.Path({str(ob_imp2)!r}).write_text({imp_ob_new!r}, encoding='utf-8')\n"
+            "        chosen =",
+        ),
+        encoding="utf-8",
+    )
+    env_imp2 = _env(tmp_path, cfg_imp2, agy_imp2, CC_AGY_TOKEN_IN_KEYCHAIN="1")
+    assert agy_login.start_two_step_login(env_imp2, force=True)["ok"] is True
+    assert json.loads(ob_imp2.read_text(encoding="utf-8"))["cloudaicompanionProject"] == "new-seat"
+    assert agy_login.get_auth_status(env_imp2)["project"] == "new-seat"
+
+    cfg_to = tmp_path / "cfg-tieronly"
+    _write_onboarding(cfg_to, project="old-seat", tier="gcp-ge-plus-tier")
+    set_to = cfg_to / "settings.json"
+    set_to.write_text(json.dumps({"gcp": {"project": "old-seat"}}), encoding="utf-8")
+    agy_to = _make_fake_acp_login_agy(
+        tmp_path / "bin-to" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={"_meta": {"antigravity": {"tier": {"id": "gcp-ge-plus-tier"}}}},
+    )
+    agy_to.write_text(
+        agy_to.read_text(encoding="utf-8").replace(
+            "        chosen =",
+            f"        pathlib.Path({str(set_to)!r}).write_text({imp_set_new!r}, encoding='utf-8')\n        chosen =",
+        ),
+        encoding="utf-8",
+    )
+    res_to = agy_login.start_two_step_login(
+        _env(tmp_path, cfg_to, agy_to, CC_AGY_TOKEN_IN_KEYCHAIN="1", CC_AGY_ENTERPRISE_PROJECT="old-seat"),
+        force=True,
+    )
+    assert res_to["ok"] is False
+    assert "new-seat" in res_to["error"] and "old-seat" in res_to["error"]
+
+    # 9. --force preserves brand-new tierId/project written by agy during authenticate.
+    cfg_fresh_ob = tmp_path / "cfg-fresh-ob"
+    ob_fresh_path = _write_onboarding(cfg_fresh_ob, project="proj-old", tier="gcp-ge-plus-tier")
+    agy_writes_ob = _make_fake_acp_login_agy(
+        tmp_path / "bin-writes-ob" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={},
+    )
+    new_ob_json = json.dumps(
+        {
+            "enterpriseOnboardingComplete": True,
+            "tierId": "gcp-ge-standard-tier",
+            "cloudaicompanionProject": "proj-new-seat",
+        }
+    )
+    agy_writes_ob.write_text(
+        agy_writes_ob.read_text(encoding="utf-8").replace(
+            "        chosen =",
+            f"        pathlib.Path({str(ob_fresh_path)!r}).parent.mkdir(parents=True, exist_ok=True)\n"
+            f"        pathlib.Path({str(ob_fresh_path)!r}).write_text({new_ob_json!r}, encoding='utf-8')\n"
+            "        chosen =",
+        ),
+        encoding="utf-8",
+    )
+    env_fresh_ob = _env(tmp_path, cfg_fresh_ob, agy_writes_ob, CC_AGY_TOKEN_IN_KEYCHAIN="1")
+    ok_fob, reason_fob = agy_login.try_acp_business_browser_login(
+        str(agy_writes_ob), env=env_fresh_ob, timeout_seconds=10, force=True
+    )
+    assert (ok_fob, reason_fob) == (True, "")
+    saved_fob = json.loads(ob_fresh_path.read_text(encoding="utf-8"))
+    assert saved_fob["tierId"] == "gcp-ge-standard-tier"
+    assert saved_fob["cloudaicompanionProject"] == "proj-new-seat"
+
+
+def test_agy_161_force_sends_logout_and_no_oauth_method_fails_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    agy_161_methods = [
+        {"id": "oauth-personal", "name": "Continue with Google"},
+        {"id": "gemini-api-key", "name": "Gemini API key"},
+        {"id": "agent-platform", "name": "Gemini Enterprise Agent Platform"},
+    ]
+    monkeypatch.setattr(agy_login.sys, "platform", "darwin")
+
+    # 1. force=True sends logout before authenticate, and tolerates -32601 on older agy builds.
+    for logout_ok, tag in ((True, "161"), (False, "legacy")):
+        cfg = tmp_path / f"cfg-{tag}"
+        cfg.mkdir()
+        rpc_log = tmp_path / f"rpc-{tag}.jsonl"
+        agy_bin = _make_fake_acp_login_agy(
+            tmp_path / f"bin-{tag}" / "agy",
+            auth_methods=agy_161_methods,
+            accepted_methods=("oauth-personal",),
+            auth_result={"_meta": {"antigravity": {"tier": {"id": "gcp-ge-standard-tier", "name": "GE Standard"}}}},
+            logout_supported=logout_ok,
+            log_path=rpc_log,
+        )
+        env = _env(tmp_path, cfg, agy_bin, CC_AGY_TOKEN_IN_KEYCHAIN="1")
+        ok, reason = agy_login.try_acp_business_browser_login(str(agy_bin), env=env, timeout_seconds=10, force=True)
+        assert (ok, reason) == (True, ""), tag
+        methods = [json.loads(ln)["method"] for ln in rpc_log.read_text(encoding="utf-8").splitlines()]
+        assert methods == ["initialize", "logout", "authenticate"], tag
+
+    # 2. Server advertising only agent-platform/gemini-api-key (no OAuth) never sends authenticate.
+    cfg_no_oauth = tmp_path / "cfg-no-oauth"
+    cfg_no_oauth.mkdir()
+    rpc_log_no = tmp_path / "rpc-no-oauth.jsonl"
+    agy_no_oauth = _make_fake_acp_login_agy(
+        tmp_path / "bin-no-oauth" / "agy",
+        auth_methods=[
+            {"id": "gemini-api-key", "name": "Gemini API key"},
+            {"id": "agent-platform", "name": "Gemini Enterprise Agent Platform"},
+        ],
+        accepted_methods=(),
+        log_path=rpc_log_no,
+    )
+    env_no = _env(tmp_path, cfg_no_oauth, agy_no_oauth, CC_AGY_TOKEN_IN_KEYCHAIN="1")
+    ok_no, reason_no = agy_login.try_acp_business_browser_login(str(agy_no_oauth), env=env_no, timeout_seconds=10)
+    assert ok_no is False
+    assert "--enterprise-adc" in reason_no
+    assert [json.loads(ln)["method"] for ln in rpc_log_no.read_text(encoding="utf-8").splitlines()] == ["initialize"]
+
+    # 3. CC_AGY_REQUIRE_GE_TIER=1 rejects empty {} oauth-personal response with no enterprise tier signal.
+    cfg_req = tmp_path / "cfg-req"
+    cfg_req.mkdir()
+    agy_empty = _make_fake_acp_login_agy(
+        tmp_path / "bin-empty" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={},
+    )
+    env_req = _env(tmp_path, cfg_req, agy_empty, CC_AGY_TOKEN_IN_KEYCHAIN="1", CC_AGY_REQUIRE_GE_TIER="1")
+    ok_req, reason_req = agy_login.try_acp_business_browser_login(str(agy_empty), env=env_req, timeout_seconds=10)
+    assert ok_req is False
+    assert "CC_AGY_REQUIRE_GE_TIER=1" in reason_req
+    assert not (cfg_req / "cache" / "onboarding.json").exists()
+
+    # 4. Cycle-2 --force switch from enterprise to rejected consumer clears stale onboarding.json,
+    #    legacy settings.json onboarding keys, and any pre-existing token file.
+    cfg_sw = tmp_path / "cfg-switch"
+    cfg_sw.mkdir()
+    _write_onboarding(cfg_sw, project="proj-old", tier="gcp-ge-plus-tier")
+    _write_valid_token(cfg_sw)
+    (cfg_sw / "settings.json").write_text(
+        json.dumps(
+            {
+                "enterpriseOnboardingComplete": True,
+                "tierId": "gcp-ge-plus-tier",
+                "cloudaicompanionProject": "proj-legacy",
+                "theme": "dark",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rpc_log_sw = tmp_path / "rpc-switch.jsonl"
+    agy_sw = _make_fake_acp_login_agy(
+        tmp_path / "bin-switch" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={"_meta": {"antigravity": {"tier": {"id": "g1-pro-tier", "name": "Google AI Pro"}}}},
+        log_path=rpc_log_sw,
+    )
+    env_sw = _env(tmp_path, cfg_sw, agy_sw, CC_AGY_TOKEN_IN_KEYCHAIN="1")
+    ok_sw, reason_sw = agy_login.try_acp_business_browser_login(str(agy_sw), env=env_sw, timeout_seconds=10, force=True)
+    assert ok_sw is False
+    assert "g1-pro-tier" in reason_sw
+    assert not (cfg_sw / "cache" / "onboarding.json").exists()
+    assert not (cfg_sw / "antigravity-oauth-token").exists()
+    saved_settings = json.loads((cfg_sw / "settings.json").read_text(encoding="utf-8"))
+    assert saved_settings == {"theme": "dark"}
+    sw_methods = [json.loads(ln)["method"] for ln in rpc_log_sw.read_text(encoding="utf-8").splitlines()]
+    assert sw_methods == ["initialize", "logout", "authenticate", "logout"]
+    next_st = agy_cli.inspect_agy_cli_offline(env_sw)
+    assert next_st["ok"] is False
+    assert next_st["tier_id"] is None
+
+    # 5. --force fails cleanly on non--32601 logout errors (e.g. -32603) without calling authenticate.
+    cfg_lerr = tmp_path / "cfg-lerr"
+    cfg_lerr.mkdir()
+    rpc_log_lerr = tmp_path / "rpc-lerr.jsonl"
+    agy_lerr = _make_fake_acp_login_agy(
+        tmp_path / "bin-lerr" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={"_meta": {"antigravity": {"tier": {"id": "gcp-ge-plus-tier"}}}},
+        logout_supported=False,
+        log_path=rpc_log_lerr,
+    )
+    agy_lerr.write_text(
+        agy_lerr.read_text(encoding="utf-8").replace("-32601", "-32603").replace("Method not found", "Keychain locked"),
+        encoding="utf-8",
+    )
+    env_lerr = _env(tmp_path, cfg_lerr, agy_lerr, CC_AGY_TOKEN_IN_KEYCHAIN="1")
+    ok_lerr, reason_lerr = agy_login.try_acp_business_browser_login(str(agy_lerr), env=env_lerr, timeout_seconds=10, force=True)
+    assert ok_lerr is False
+    assert "Keychain locked" in reason_lerr
+    assert [json.loads(ln)["method"] for ln in rpc_log_lerr.read_text(encoding="utf-8").splitlines()] == [
+        "initialize",
+        "logout",
+    ]
+
+
+def test_agy_login_status_and_doctor_human_show_active_auth_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    from server.doctor import format_doctor_human, run_doctor
+
+    cfg = tmp_path / "cfg"
+    _write_valid_token(cfg)
+    _write_onboarding(cfg, project="proj-alpha")
+    fake_bearer = "ya" + "29.secret-leak-test"
+    fake_refresh = "1//" + "0gEXAMPLE_REFRESH_TOKEN_12345"
+    fake_jwt = "eyJ" + "hbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.SIGVALUE"
+    fake_secret = "GOCSPX-" + "syntheticClientSecret99"
+    agy_bin = _make_fake_acp_login_agy(
+        tmp_path / "bin" / "agy",
+        version="1.6.1",
+        live_status_output=(
+            "Signed in as dev@example.com "
+            f"(Google Cloud / Enterprise, project: proj-alpha, tier: gcp-ge-plus-tier) "
+            f"Bearer {fake_bearer} refresh_token={fake_refresh} id_token={fake_jwt} "
+            f"client_secret={fake_secret} https://auth.example/cb?state=STATETOK&code=4/0AUTHCODE12345"
+        ),
+    )
+    env = _env(tmp_path, cfg, agy_bin, CC_AGY_TOKEN_IN_KEYCHAIN="0", CC_AGY_AUTH_MODE="gemini_enterprise")
+
+    st = agy_login.get_auth_status(env, live=True)
+    assert st["ok"] is True
+    assert st["active_auth_mode"] == "gemini_enterprise"
+    assert st["configured_auth_mode"] == "gemini_enterprise"
+    assert st["tier_id"] == "gcp-ge-plus-tier"
+    assert st["tier_verified_enterprise"] is True
+    assert st["project"] == "proj-alpha"
+    assert st["agy_live_status"]["ok"] is True
+    live_out = st["agy_live_status"]["output"]
+    assert "Google Cloud / Enterprise" in live_out
+    for secret in (fake_bearer, fake_refresh, fake_jwt, fake_secret, "STATETOK", "4/0AUTHCODE12345"):
+        assert secret not in live_out
+    extra_redacted = agy_login._redact_live_status_output(
+        '{"apiKey":"opaqueKeyC","token":"syntheticOpaqueValue","Authorization":"Basic ZmFrZTp0ZXN0",'
+        '"access_token":"Bearer syntheticValue"} x-goog-api-key: SECRET_HDR Authorization: Basic dXNlcjpwYXNz '
+        "password=hunter2SECRET https://x.example/#state=FRAGSTATE | Basic plan | Token: valid (expires in 52m)"
+    )
+    for leaked in (
+        "opaqueKeyC",
+        "syntheticOpaqueValue",
+        "ZmFrZTp0ZXN0",
+        "syntheticValue",
+        "SECRET_HDR",
+        "dXNlcjpwYXNz",
+        "hunter2SECRET",
+        "FRAGSTATE",
+    ):
+        assert leaked not in extra_redacted
+    assert "Basic plan" in extra_redacted
+    assert "Token: valid" in extra_redacted
+
+    # Misconfigured/invalid CC_AGY_AUTH_MODE must return ok=False and surface auth_error.
+    st_bad = agy_login.get_auth_status({**env, "CC_AGY_AUTH_MODE": "bogus-mode"})
+    assert st_bad["ok"] is False
+    assert st_bad["active_auth_mode"] is None
+    assert st_bad["error"]
+
+    st_missing_key = agy_login.get_auth_status({**env, "CC_AGY_AUTH_MODE": "api_key"})
+    assert st_missing_key["ok"] is False
+    assert st_missing_key["error"]
+
+    # Non-GE active mode reports its own project and omits irrelevant agy install remediation.
+    st_vertex = agy_login.get_auth_status(
+        {**env, "CC_AGY_AUTH_MODE": "vertex", "GOOGLE_CLOUD_PROJECT": "vertex-real-proj"}
+    )
+    assert st_vertex["ok"] is True
+    assert st_vertex["active_auth_mode"] == "vertex"
+    assert st_vertex["project"] == "vertex-real-proj"
+    assert st_vertex["remediation"] is None
+
+    # CLI `--status --json` takes precedence even when commands/login.md passes `--start --json --status`.
+    monkeypatch.setattr(agy_login, "_apply_host_settings_to_environ", lambda: None)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    rc = agy_login.main(["--start", "--json", "--status"])
+    assert rc == 0
+    cli_payload = json.loads(capsys.readouterr().out)
+    assert cli_payload["active_auth_mode"] == "gemini_enterprise"
+    assert cli_payload["project"] == "proj-alpha"
+
+    doc = run_doctor(workspace_root=tmp_path, env=env)
+    human = format_doctor_human(doc)
+    assert "project=proj-alpha" in human
+    assert "verified_enterprise=True" in human
+    assert "source=token_file" in human

@@ -1,7 +1,8 @@
 """Interactive and two-step headless Gemini Enterprise OAuth login for `agy`.
 
 Supports three seamless sign-in paths without requiring users to navigate full-screen TUI menus:
-1. Local desktop browser loopback (`agy acp` `authenticate` with `methodId="oauth-business"`):
+1. Local desktop browser loopback (`agy acp` `authenticate`, negotiating `oauth-business` on
+   older `agy` builds or unified `oauth-personal` on `agy` 1.6.1+ from `initialize` `authMethods`):
    automatically opens the browser on local macOS/Windows/Linux desktops and saves credentials
    with zero code copy-pasting.
 2. Interactive terminal PKCE (`AGY_CLI_CDE_AUTH_ACTION=login agy` attached to `/dev/tty`):
@@ -682,25 +683,222 @@ def _login_child_env(env: Mapping[str, str]) -> dict[str, str]:
     return child
 
 
+def _extract_acp_authenticate_tier(reply: Mapping[str, Any] | None) -> tuple[str | None, str | None]:
+    """Extract `(tier_id, tier_name)` from `authenticate` result `_meta.antigravity.tier`."""
+    if not isinstance(reply, Mapping):
+        return None, None
+    res = reply.get("result")
+    if not isinstance(res, Mapping):
+        return None, None
+    meta = res.get("_meta")
+    if not isinstance(meta, Mapping):
+        return None, None
+    agy_meta = meta.get("antigravity")
+    if not isinstance(agy_meta, Mapping):
+        return None, None
+    tier = agy_meta.get("tier")
+    if isinstance(tier, str):
+        return tier.strip() or None, None
+    if not isinstance(tier, Mapping):
+        return None, None
+    raw_id = tier.get("id")
+    raw_name = tier.get("name")
+    tier_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
+    tier_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
+    return tier_id, tier_name
+
+
+def _read_token_file_claims(token_file: Path) -> tuple[str, str, str]:
+    """Return `(auth_method, user_tier, project_id)` from a stored `agy` token file."""
+    if not token_file.is_file():
+        return "", "", ""
+    try:
+        stored = json.loads(token_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return "", "", ""
+    if not isinstance(stored, Mapping):
+        return "", "", ""
+    raw_method = stored.get("auth_method")
+    raw_tier = stored.get("user_tier")
+    raw_proj = stored.get("project_id")
+    auth_method = raw_method.strip().lower() if isinstance(raw_method, str) else ""
+    user_tier = raw_tier.strip() if isinstance(raw_tier, str) else ""
+    project_id = raw_proj.strip() if isinstance(raw_proj, str) else ""
+    return auth_method, user_tier, project_id
+
+
+def _read_onboarding_explicit_enterprise(onboarding_file: Path) -> bool:
+    """Return True when `onboarding.json` explicitly records enterprise onboarding."""
+    if not onboarding_file.is_file():
+        return False
+    try:
+        data = json.loads(onboarding_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(data, Mapping):
+        return False
+    if data.get("enterpriseOnboardingComplete") is True:
+        return True
+    raw_prev = data.get("previousAuthMethod")
+    prev = raw_prev.strip().lower() if isinstance(raw_prev, str) else ""
+    return prev in ("gcp", "wif", "adc", "gateway") and data.get("consumerOnboardingComplete") is not True
+
+
+_LEGACY_SETTINGS_ONBOARDING_KEYS: tuple[str, ...] = (
+    "onboardingComplete",
+    "enterpriseOnboardingComplete",
+    "consumerOnboardingComplete",
+    "tierId",
+    "tierName",
+    "cloudaicompanionProject",
+    "previousAuthMethod",
+)
+
+
+def _clear_stale_enterprise_onboarding(
+    config_dir: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    force_unlink: bool = False,
+    clear_token_file: bool = False,
+) -> None:
+    """Remove stale enterprise proof from `onboarding.json`, legacy `settings.json`, and optionally token file."""
+    from server.agy_cli import is_enterprise_tier_id
+
+    changed = False
+    onboarding_file = config_dir / "cache" / "onboarding.json"
+    if onboarding_file.is_file():
+        should_unlink = force_unlink
+        if not should_unlink:
+            try:
+                data = json.loads(onboarding_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeDecodeError):
+                data = None
+            if isinstance(data, Mapping):
+                raw_prev = data.get("previousAuthMethod")
+                prev = raw_prev.strip().lower() if isinstance(raw_prev, str) else ""
+                raw_proj = data.get("cloudaicompanionProject")
+                has_proj = isinstance(raw_proj, str) and bool(raw_proj.strip())
+                should_unlink = bool(
+                    data.get("enterpriseOnboardingComplete") is True
+                    or prev in ("gcp", "wif", "adc", "gateway")
+                    or has_proj
+                    or is_enterprise_tier_id(data.get("tierId"))
+                )
+        if should_unlink:
+            try:
+                onboarding_file.unlink(missing_ok=True)
+                changed = True
+            except OSError:
+                pass
+
+    settings_file = config_dir / "settings.json"
+    if settings_file.is_file():
+        try:
+            sdata = json.loads(settings_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            sdata = None
+        if isinstance(sdata, dict) and any(k in sdata for k in _LEGACY_SETTINGS_ONBOARDING_KEYS):
+            raw_prev = sdata.get("previousAuthMethod")
+            prev = raw_prev.strip().lower() if isinstance(raw_prev, str) else ""
+            raw_proj = sdata.get("cloudaicompanionProject")
+            has_proj = isinstance(raw_proj, str) and bool(raw_proj.strip())
+            is_ent_settings = bool(
+                force_unlink
+                or sdata.get("enterpriseOnboardingComplete") is True
+                or prev in ("gcp", "wif", "adc", "gateway")
+                or has_proj
+                or is_enterprise_tier_id(sdata.get("tierId"))
+            )
+            if is_ent_settings:
+                for key in _LEGACY_SETTINGS_ONBOARDING_KEYS:
+                    sdata.pop(key, None)
+                try:
+                    _atomic_write_private(settings_file, (json.dumps(sdata, indent=2) + "\n").encode("utf-8"))
+                    changed = True
+                except OSError:
+                    pass
+
+    if clear_token_file:
+        token_file = config_dir / "antigravity-oauth-token"
+        if token_file.exists():
+            try:
+                token_file.unlink(missing_ok=True)
+                changed = True
+            except OSError:
+                pass
+
+    if changed:
+        invalidate_agy_auth_caches(env=env, config_dir=config_dir)
+
+
+def _format_browser_signin_failure(browser_error: str, *, explicit_proj: str = "") -> str:
+    """Format a macOS/Windows browser sign-in error without contradicting specific remediation."""
+    proj_note = f" (seat project '{explicit_proj}' unchanged until it succeeds)." if explicit_proj else "."
+    has_specific_remediation = any(
+        token in browser_error
+        for token in (
+            "/cc-agy-plugin:login",
+            "agy login",
+            "agy logout",
+            "--enterprise-adc",
+            "CC_AGY_REQUIRE_GE_TIER",
+            "CC_AGY_ALLOW_CONSUMER_AGY",
+        )
+    )
+    if has_specific_remediation:
+        err_text = f"Browser sign-in didn't finish ({browser_error})"
+        return f"{err_text}{proj_note}" if explicit_proj else err_text
+    return (
+        f"Browser sign-in didn't finish ({browser_error}). Run `/cc-agy-plugin:login` again and "
+        f"complete the sign-in in the browser window that opens{proj_note}"
+    )
+
+
+def _format_no_oauth_method_error(advertised: list[str]) -> str:
+    offered = ", ".join(advertised) if advertised else "none"
+    if "agent-platform" in advertised:
+        return (
+            f"agy acp did not offer a Google browser sign-in method (offered: {offered}). "
+            "If your organization uses Application Default Credentials, run "
+            "`gcloud auth application-default login` and configure `--enterprise-adc`; "
+            "otherwise check `agy login --status` or your admin auth policy."
+        )
+    return (
+        f"agy acp did not offer a Google browser sign-in method (offered: {offered}). "
+        "Run `agy login --status` or check your `agy` version and admin auth policy."
+    )
+
+
 def try_acp_business_browser_login(
     agy_bin: str,
     *,
     env: Mapping[str, str],
     timeout_seconds: float = 110.0,
+    force: bool = False,
 ) -> tuple[bool, str]:
-    """Sign in through agy's own browser flow (`agy acp` authenticate `oauth-business`).
+    """Sign in through agy's own browser flow (`agy acp` `initialize` + `authenticate`).
 
-    Every read has a deadline: `agy acp` can stay silent (browser closed, sign-in abandoned),
-    and a blocking `readline()` would hang the caller, which on the agent path is the user's
-    Claude Code session.
+    Reads `authMethods` from the `initialize` reply and picks `oauth-business` (legacy `agy`)
+    or unified `oauth-personal` (`agy` 1.6.1+). Every read has a deadline: `agy acp` can stay
+    silent (browser closed, sign-in abandoned), and a blocking `readline()` would hang the
+    caller, which on the agent path is the user's Claude Code session.
     """
     import queue
     import threading
 
-    from server.agy_cli import _stat_sig, stored_token_problem
+    from server.agy_acp import extract_acp_auth_methods, select_acp_oauth_method
+    from server.agy_cli import (
+        _read_onboarding_metadata_ext,
+        _stat_sig,
+        is_consumer_tier_id,
+        is_enterprise_tier_id,
+        stored_token_problem,
+    )
 
     config_dir = agy_cli_config_dir(env)
     token_file = config_dir / "antigravity-oauth-token"
+    onboarding_file = config_dir / "cache" / "onboarding.json"
     pre_token_sig = _stat_sig(token_file)
     pre_token_bytes: bytes | None = None
     if token_file.is_file():
@@ -708,6 +906,21 @@ def try_acp_business_browser_login(
             pre_token_bytes = token_file.read_bytes()
         except OSError:
             pre_token_bytes = None
+    pre_onboarding_sig = _stat_sig(onboarding_file)
+    pre_onboarding_bytes: bytes | None = None
+    if onboarding_file.is_file():
+        try:
+            pre_onboarding_bytes = onboarding_file.read_bytes()
+        except OSError:
+            pre_onboarding_bytes = None
+    # Capture explicit caller-pinned seat project before spawning `agy`; pre-existing
+    # `settings.json` `gcp.project` is a preference, not a mandatory pin.
+    requested_proj = _first_env(
+        env,
+        "CC_AGY_ENTERPRISE_PROJECT",
+        "CLAUDE_PLUGIN_OPTION_ENTERPRISE_PROJECT",
+        "CC_AGY_USERCFG_ENTERPRISE_PROJECT",
+    )
 
     proc = subprocess.Popen(
         [agy_bin, "acp"],
@@ -745,6 +958,32 @@ def try_acp_business_browser_login(
             if isinstance(msg, dict) and msg.get("id") == request_id:
                 return msg, ""
 
+    overall_deadline = time.monotonic() + float(timeout_seconds)
+
+    def _best_effort_acp_logout(rpc_id: int) -> None:
+        if proc.stdin is None or proc.poll() is not None:
+            return
+        try:
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "method": "logout", "params": {}}) + "\n")
+            proc.stdin.flush()
+            # Use a dedicated 2s grace window so cleanup logout is not starved when authenticate
+            # finishes close to `overall_deadline`.
+            _await_reply(rpc_id, time.monotonic() + 2.0)
+        except (OSError, ValueError):
+            pass
+
+    def _unlink_stale_token_if_needed() -> None:
+        if (
+            not token_written_during_login
+            and token_file.exists()
+            and (
+                _keychain_without_fallback(env)
+                or stored_token_problem(token_file) is not None
+                or _is_auth_failure_marker_active(config_dir, (token_file,))
+            )
+        ):
+            token_file.unlink(missing_ok=True)
+
     try:
         assert proc.stdin is not None
         proc.stdin.write(
@@ -759,15 +998,66 @@ def try_acp_business_browser_login(
             + "\n"
         )
         proc.stdin.flush()
-        reply, reason = _await_reply(1, time.monotonic() + min(20.0, timeout_seconds))
-        if reply is None:
+        init_reply, reason = _await_reply(1, min(overall_deadline, time.monotonic() + min(20.0, float(timeout_seconds))))
+        if init_reply is None:
             return False, reason
+        if init_reply.get("error"):
+            err_obj = init_reply["error"]
+            err_msg = err_obj.get("message") if isinstance(err_obj, Mapping) else str(err_obj)
+            return False, str(err_msg or "agy acp initialize failed")
+
+        advertised = extract_acp_auth_methods(init_reply.get("result"))
+        method_id = select_acp_oauth_method(advertised)
+        if method_id is None:
+            return False, _format_no_oauth_method_error(advertised or [])
+
+        next_id = 2
+        if force:
+            # On unified-login agy builds (1.6.1+), authenticate(oauth-personal) silently reuses
+            # an existing stored session instead of opening the browser. Issue ACP logout first
+            # on --force (tolerating only -32601 Method not found on older builds).
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": next_id, "method": "logout", "params": {}}) + "\n")
+            proc.stdin.flush()
+            logout_budget = min(10.0, max(1.0, float(timeout_seconds) * 0.25))
+            logout_reply, reason = _await_reply(
+                next_id,
+                min(overall_deadline, time.monotonic() + logout_budget),
+            )
+            if logout_reply is None:
+                # Logout was sent and may already have cleared agy's session; do not leave stale
+                # local enterprise proof claiming the old seat is still active.
+                _clear_stale_enterprise_onboarding(config_dir, env=env, force_unlink=True, clear_token_file=True)
+                if reason == "timed out waiting for the browser sign-in":
+                    reason = "timed out waiting for agy acp logout"
+                return False, reason
+            next_id += 1
+            logout_err = logout_reply.get("error")
+            if logout_err:
+                err_code = logout_err.get("code") if isinstance(logout_err, Mapping) else None
+                err_msg = logout_err.get("message") if isinstance(logout_err, Mapping) else str(logout_err)
+                is_method_not_found = err_code == -32601 or "method not found" in str(err_msg or "").lower()
+                if not is_method_not_found:
+                    return (
+                        False,
+                        f"Could not clear the previous sign-in before re-authenticating ({err_msg or 'logout failed'}). "
+                        "Run `agy logout && agy login` in a terminal.",
+                    )
+            else:
+                # Active agy session was cleared; drop stale local enterprise proof and any old
+                # file token immediately so a failed/rejected sign-in cannot trust the old seat.
+                _clear_stale_enterprise_onboarding(config_dir, env=env, force_unlink=True, clear_token_file=True)
+                pre_onboarding_sig = _stat_sig(onboarding_file)
+                pre_onboarding_bytes = None
+                pre_token_sig = _stat_sig(token_file)
+                pre_token_bytes = None
+
         proc.stdin.write(
-            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "authenticate", "params": {"methodId": "oauth-business"}})
+            json.dumps({"jsonrpc": "2.0", "id": next_id, "method": "authenticate", "params": {"methodId": method_id}})
             + "\n"
         )
         proc.stdin.flush()
-        reply, reason = _await_reply(2, time.monotonic() + timeout_seconds)
+        reply, reason = _await_reply(next_id, overall_deadline)
+        next_id += 1
         if reply is None:
             return False, reason
         if reply.get("error"):
@@ -775,11 +1065,11 @@ def try_acp_business_browser_login(
             err_msg = err_obj.get("message") if isinstance(err_obj, Mapping) else str(err_obj)
             return False, str(err_msg or "agy acp authenticate failed")
 
-        # authenticate(oauth-business) only succeeds after agy's own resolveEnterpriseLicense
-        # ran. Compare the token file's stat+bytes against the pre-login snapshot so we know
-        # whether THIS login wrote `antigravity-oauth-token` (e.g. Linux desktop keyring
-        # fallback) vs saved into the OS keychain (where any pre-existing token file is stale
-        # and must not shadow the new keychain sign-in).
+        auth_tier_id, auth_tier_name = _extract_acp_authenticate_tier(reply)
+
+        # Compare token and onboarding snapshots against pre-login state so we know whether THIS
+        # login wrote `antigravity-oauth-token` / `cache/onboarding.json` vs saved into the OS
+        # keychain (where any pre-existing token file is stale and must not shadow keychain login).
         cur_token_sig = _stat_sig(token_file)
         cur_token_bytes: bytes | None = None
         if token_file.is_file():
@@ -791,6 +1081,212 @@ def try_acp_business_browser_login(
             cur_token_sig != pre_token_sig or cur_token_bytes != pre_token_bytes
         )
 
+        cur_onboarding_sig = _stat_sig(onboarding_file)
+        cur_onboarding_bytes: bytes | None = None
+        if onboarding_file.is_file():
+            try:
+                cur_onboarding_bytes = onboarding_file.read_bytes()
+            except OSError:
+                cur_onboarding_bytes = None
+        onboarding_written_during_login = onboarding_file.is_file() and (
+            cur_onboarding_sig != pre_onboarding_sig or cur_onboarding_bytes != pre_onboarding_bytes
+        )
+
+        if method_id == "oauth-personal":
+            require_ge_tier = _env_truthy(env, "CC_AGY_REQUIRE_GE_TIER")
+            allow_consumer = _env_truthy(env, "CC_AGY_ALLOW_CONSUMER_AGY") and not require_ge_tier
+            _ob_complete, ob_proj, ob_tier, ob_consumer_only = _read_onboarding_metadata_ext(config_dir)
+            ob_explicit_ent = _read_onboarding_explicit_enterprise(onboarding_file)
+            tok_method, tok_tier, tok_proj = (
+                _read_token_file_claims(token_file) if token_written_during_login else ("", "", "")
+            )
+            consumer_signals = [
+                sig
+                for sig in (
+                    auth_tier_id,
+                    auth_tier_name if not auth_tier_id else None,
+                    tok_tier if token_written_during_login else None,
+                    ob_tier if not auth_tier_id else None,
+                )
+                if is_consumer_tier_id(sig)
+            ]
+            detected_consumer = bool(consumer_signals) or (not auth_tier_id and ob_consumer_only)
+            if detected_consumer:
+                tier_label = (
+                    consumer_signals[0]
+                    if consumer_signals
+                    else (ob_tier or auth_tier_id or auth_tier_name or "consumer")
+                )
+                if not allow_consumer:
+                    _clear_stale_enterprise_onboarding(
+                        config_dir,
+                        env=env,
+                        clear_token_file=bool(token_written_during_login or force),
+                    )
+                    _best_effort_acp_logout(next_id)
+                    return (
+                        False,
+                        f"Signed in with a personal/consumer Google account (tier={tier_label}) "
+                        "instead of a licensed Gemini Enterprise seat. Run `/cc-agy-plugin:login --force` "
+                        "(or `agy logout && agy login`) and select your Gemini Enterprise work account/plan.",
+                    )
+                _unlink_stale_token_if_needed()
+                if not onboarding_written_during_login or auth_tier_id:
+                    _mark_consumer_onboarding_complete(
+                        config_dir,
+                        env=env,
+                        tier_id=tier_label,
+                        tier_name=auth_tier_name,
+                    )
+                else:
+                    clear_auth_failure_marker(config_dir)
+                    invalidate_agy_auth_caches(env=env, config_dir=config_dir)
+                return True, ""
+
+            # Repairable GCP token file (written without user_tier, or missing tier under strict
+            # CC_AGY_REQUIRE_GE_TIER): let license lookup resolve the seat before rejecting.
+            if (
+                token_written_during_login
+                and tok_method == "gcp"
+                and not tok_tier
+                and (not tok_proj or require_ge_tier)
+                and not auth_tier_id
+            ):
+                onboarding_heal = finalize_enterprise_onboarding(
+                    config_dir,
+                    _home_dir(env),
+                    had_standalone_token_before=True,
+                    env=env,
+                )
+                if onboarding_heal.get("verified"):
+                    return True, ""
+                tok_method, tok_tier, tok_proj = _read_token_file_claims(token_file)
+
+            post_settings_proj = ""
+            if requested_proj:
+                try:
+                    post_settings = json.loads((config_dir / "settings.json").read_text(encoding="utf-8"))
+                    if isinstance(post_settings, Mapping) and isinstance(post_settings.get("gcp"), Mapping):
+                        raw_post_proj = post_settings["gcp"].get("project")
+                        if isinstance(raw_post_proj, str):
+                            post_settings_proj = raw_post_proj.strip()
+                except (OSError, ValueError, UnicodeDecodeError):
+                    post_settings_proj = ""
+            ob_tier_ok = not ob_tier or is_enterprise_tier_id(ob_tier)
+            fresh_conflicting_proj = ""
+            if requested_proj:
+                if onboarding_written_during_login and ob_proj and ob_proj != requested_proj:
+                    fresh_conflicting_proj = ob_proj
+                elif token_written_during_login and tok_proj and tok_proj != requested_proj:
+                    fresh_conflicting_proj = tok_proj
+                elif post_settings_proj and post_settings_proj != requested_proj:
+                    fresh_conflicting_proj = post_settings_proj
+            fresh_project_conflict = bool(fresh_conflicting_proj)
+            stale_project_switch = bool(
+                requested_proj and not onboarding_written_during_login and ob_proj and requested_proj != ob_proj
+            )
+            fresh_ob_confirmed = (
+                not auth_tier_id
+                and onboarding_written_during_login
+                and not ob_consumer_only
+                and ob_tier_ok
+                and not fresh_project_conflict
+                and (
+                    is_enterprise_tier_id(ob_tier)
+                    or ob_explicit_ent
+                    or (bool(ob_proj) and not require_ge_tier)
+                )
+            )
+            reused_ent_confirmed = (
+                not force
+                and not auth_tier_id
+                and not onboarding_written_during_login
+                and not token_written_during_login
+                and not ob_consumer_only
+                and ob_explicit_ent
+                and ob_tier_ok
+                and not stale_project_switch
+                and not _is_auth_failure_marker_active(config_dir, (onboarding_file,))
+            )
+            fresh_tok_confirmed = (
+                not auth_tier_id
+                and token_written_during_login
+                and not is_consumer_tier_id(tok_tier)
+                and not fresh_project_conflict
+                and (
+                    is_enterprise_tier_id(tok_tier)
+                    or (tok_method == "gcp" and not tok_tier and bool(tok_proj) and not require_ge_tier)
+                )
+            )
+            enterprise_confirmed = (
+                (is_enterprise_tier_id(auth_tier_id) and not fresh_project_conflict)
+                or (not auth_tier_id and is_enterprise_tier_id(auth_tier_name) and not fresh_project_conflict)
+                or fresh_ob_confirmed
+                or reused_ent_confirmed
+                or fresh_tok_confirmed
+            )
+            if not enterprise_confirmed:
+                if fresh_project_conflict:
+                    if force or onboarding_written_during_login or token_written_during_login:
+                        _clear_stale_enterprise_onboarding(
+                            config_dir,
+                            env=env,
+                            force_unlink=bool(onboarding_written_during_login),
+                            clear_token_file=bool(token_written_during_login or force),
+                        )
+                    return (
+                        False,
+                        f"Browser sign-in confirmed seat project '{fresh_conflicting_proj}' instead of requested "
+                        f"project '{requested_proj}'. Run `/cc-agy-plugin:login --force --project {requested_proj}` "
+                        f"(or `--project {fresh_conflicting_proj}` to accept that seat).",
+                    )
+                if allow_consumer:
+                    _unlink_stale_token_if_needed()
+                    _mark_consumer_onboarding_complete(
+                        config_dir,
+                        env=env,
+                        tier_id=auth_tier_id or "unverified",
+                        tier_name=auth_tier_name,
+                    )
+                    return True, ""
+                # Clean up/logout when `--force` was requested, this call wrote new unverified
+                # state, or `agy` explicitly reported a non-enterprise tier; never destroy an
+                # existing healthy session on silent tierless uncertainty.
+                wrote_new_state = bool(token_written_during_login or onboarding_written_during_login)
+                if force or wrote_new_state or bool(auth_tier_id):
+                    _clear_stale_enterprise_onboarding(
+                        config_dir,
+                        env=env,
+                        force_unlink=bool(onboarding_written_during_login),
+                        clear_token_file=bool(token_written_during_login or force),
+                    )
+                    _best_effort_acp_logout(next_id)
+                if auth_tier_id:
+                    return (
+                        False,
+                        f"Browser sign-in returned an unrecognized non-enterprise tier ({auth_tier_id}) "
+                        "instead of a verified Gemini Enterprise seat. Run `agy login --status` to check "
+                        "your active plan or run `/cc-agy-plugin:login --force` and pick your Gemini "
+                        "Enterprise seat.",
+                    )
+                if require_ge_tier:
+                    return (
+                        False,
+                        "Browser sign-in completed, but `agy` did not report a verified Gemini Enterprise "
+                        "license tier while CC_AGY_REQUIRE_GE_TIER=1 is set. Run `agy login --status` to "
+                        "check your active plan or run `/cc-agy-plugin:login --force` and pick your Gemini "
+                        "Enterprise seat.",
+                    )
+                return (
+                    False,
+                    "Browser sign-in completed via unified Google OAuth, but `agy` did not confirm a "
+                    "Gemini Enterprise license tier or seat project. Run `agy login --status` to check "
+                    "your active plan or run `/cc-agy-plugin:login --force` and pick your Gemini "
+                    "Enterprise seat.",
+                )
+
+        reset_stale_onboarding = bool(force and not onboarding_written_during_login)
+        preserve_fresh_project = bool(onboarding_written_during_login and not requested_proj)
         if _platform_keeps_token_in_keychain(env):
             if token_written_during_login:
                 onboarding = finalize_enterprise_onboarding(
@@ -804,20 +1300,29 @@ def try_acp_business_browser_login(
                 # Keep the newly written token file on disk (never delete it or falsely mark
                 # onboarding complete when the file still has a problem/missing license).
                 if stored_token_problem(token_file) is None:
-                    _mark_enterprise_onboarding_complete(config_dir, env=env)
+                    _mark_enterprise_onboarding_complete(
+                        config_dir,
+                        env=env,
+                        tier_id=auth_tier_id,
+                        tier_name=auth_tier_name,
+                        reset_stale=reset_stale_onboarding,
+                        preserve_fresh_project=preserve_fresh_project,
+                    )
                     return True, ""
                 return False, describe_onboarding_problem(onboarding)
             # Token went to the OS keychain (or agy reused a healthy Linux desktop file token):
             # unlink a pre-existing token file only on keychain-only OSes (macOS/Windows, where
             # agy always saves to the OS keychain and an old SSH file would shadow it) or when
             # the existing file is broken or invalidated by cc-agy-auth-failed.
-            if token_file.exists() and (
-                _keychain_without_fallback(env)
-                or stored_token_problem(token_file) is not None
-                or _is_auth_failure_marker_active(config_dir, (token_file,))
-            ):
-                token_file.unlink(missing_ok=True)
-            _mark_enterprise_onboarding_complete(config_dir, env=env)
+            _unlink_stale_token_if_needed()
+            _mark_enterprise_onboarding_complete(
+                config_dir,
+                env=env,
+                tier_id=auth_tier_id,
+                tier_name=auth_tier_name,
+                reset_stale=reset_stale_onboarding,
+                preserve_fresh_project=preserve_fresh_project,
+            )
             return True, ""
 
         if not token_written_during_login and token_file.exists() and stored_token_problem(token_file) is not None:
@@ -832,10 +1337,24 @@ def try_acp_business_browser_login(
             return True, ""
         if onboarding.get("problem") == "keychain":
             # The token went to the OS keychain, which this plugin can't read; agy confirmed it.
-            _mark_enterprise_onboarding_complete(config_dir, env=env)
+            _mark_enterprise_onboarding_complete(
+                config_dir,
+                env=env,
+                tier_id=auth_tier_id,
+                tier_name=auth_tier_name,
+                reset_stale=reset_stale_onboarding,
+                preserve_fresh_project=preserve_fresh_project,
+            )
             return True, ""
         if token_file.is_file() and stored_token_problem(token_file) is None:
-            _mark_enterprise_onboarding_complete(config_dir, env=env)
+            _mark_enterprise_onboarding_complete(
+                config_dir,
+                env=env,
+                tier_id=auth_tier_id,
+                tier_name=auth_tier_name,
+                reset_stale=reset_stale_onboarding,
+                preserve_fresh_project=preserve_fresh_project,
+            )
             return True, ""
         return False, describe_onboarding_problem(onboarding)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
@@ -950,7 +1469,14 @@ def _exchange_code_with_running_cde_proc(
     return result
 
 
-def _browser_sign_in(agy_bin: str, source: Mapping[str, str], explicit_proj: str, timeout_seconds: float) -> tuple[bool, str]:
+def _browser_sign_in(
+    agy_bin: str,
+    source: Mapping[str, str],
+    explicit_proj: str,
+    timeout_seconds: float,
+    *,
+    force: bool = False,
+) -> tuple[bool, str]:
     """agy's own browser sign-in, optionally for a specific seat project.
 
     agy's license lookup reads gcp.project from its settings.json, so a requested project is
@@ -961,12 +1487,42 @@ def _browser_sign_in(agy_bin: str, source: Mapping[str, str], explicit_proj: str
     previous = settings_file.read_bytes() if settings_file.is_file() else None
     if explicit_proj:
         _set_agy_settings_project(settings_file.parent, explicit_proj)
-    signed_in, error = try_acp_business_browser_login(agy_bin, env=source, timeout_seconds=timeout_seconds)
+    login_env = {**source, "CC_AGY_ENTERPRISE_PROJECT": explicit_proj} if explicit_proj else source
+    if force:
+        signed_in, error = try_acp_business_browser_login(
+            agy_bin, env=login_env, timeout_seconds=timeout_seconds, force=True
+        )
+    else:
+        signed_in, error = try_acp_business_browser_login(agy_bin, env=login_env, timeout_seconds=timeout_seconds)
     if not signed_in and explicit_proj:
         if previous is None:
             settings_file.unlink(missing_ok=True)
         else:
-            _atomic_write_private(settings_file, previous)
+            # Restore only `gcp` settings from `previous` when both snapshots are JSON objects;
+            # if `settings.json` was removed during login, strip legacy onboarding keys from
+            # `previous` before restoring so revoked legacy proof is never resurrected.
+            try:
+                prev_obj = json.loads(previous.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                prev_obj = None
+            try:
+                cur_obj = json.loads(settings_file.read_text(encoding="utf-8")) if settings_file.is_file() else None
+            except (OSError, ValueError, UnicodeDecodeError):
+                cur_obj = None
+            if isinstance(prev_obj, dict) and isinstance(cur_obj, dict):
+                if "gcp" in prev_obj:
+                    cur_obj["gcp"] = prev_obj["gcp"]
+                else:
+                    cur_obj.pop("gcp", None)
+                _atomic_write_private(settings_file, (json.dumps(cur_obj, indent=2) + "\n").encode("utf-8"))
+            elif isinstance(prev_obj, dict):
+                sanitized = dict(prev_obj)
+                if force or not (settings_file.parent / "cache" / "onboarding.json").is_file():
+                    for key in _LEGACY_SETTINGS_ONBOARDING_KEYS:
+                        sanitized.pop(key, None)
+                _atomic_write_private(settings_file, (json.dumps(sanitized, indent=2) + "\n").encode("utf-8"))
+            else:
+                _atomic_write_private(settings_file, previous)
     return signed_in, error
 
 
@@ -1001,8 +1557,70 @@ def _set_agy_settings_project(config_dir: Path, project: str) -> None:
     _atomic_write_private(settings_file, (json.dumps(data, indent=2) + "\n").encode("utf-8"))
 
 
-def _mark_enterprise_onboarding_complete(config_dir: Path, *, env: Mapping[str, str] | None = None) -> None:
+def _mark_enterprise_onboarding_complete(
+    config_dir: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    tier_id: str | None = None,
+    tier_name: str | None = None,
+    reset_stale: bool = False,
+    preserve_fresh_project: bool = False,
+) -> None:
     """Record that agy itself confirmed the enterprise sign-in (token kept in the OS keychain)."""
+    onboarding_file = config_dir / "cache" / "onboarding.json"
+    existing: dict[str, Any] = {}
+    if onboarding_file.is_file():
+        try:
+            loaded = json.loads(onboarding_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, ValueError):
+            existing = {}
+    if reset_stale:
+        existing.pop("tierId", None)
+        existing.pop("tierName", None)
+        existing.pop("cloudaicompanionProject", None)
+    existing.update(
+        {
+            "consumerOnboardingComplete": False,
+            "enterpriseOnboardingComplete": True,
+            "previousAuthMethod": "gcp",
+        }
+    )
+    if tier_id:
+        existing["tierId"] = str(tier_id)
+        existing["tierName"] = str(tier_name or tier_id)
+    else:
+        from server.agy_cli import is_consumer_tier_id
+
+        if is_consumer_tier_id(existing.get("tierId")):
+            existing.pop("tierId", None)
+            existing.pop("tierName", None)
+    # Preserve a fresh cloudaicompanionProject just written by agy on an unpinned login;
+    # otherwise record the project from settings.json (which holds any explicit --project).
+    fresh_proj = existing.get("cloudaicompanionProject")
+    keep_fresh = preserve_fresh_project and isinstance(fresh_proj, str) and bool(fresh_proj.strip())
+    if not keep_fresh:
+        try:
+            settings = json.loads((config_dir / "settings.json").read_text(encoding="utf-8"))
+            project = settings.get("gcp", {}).get("project") if isinstance(settings, dict) else None
+            if project:
+                existing["cloudaicompanionProject"] = str(project)
+        except (OSError, ValueError, AttributeError):
+            pass
+    _atomic_write_private(onboarding_file, (json.dumps(existing, indent=2) + "\n").encode("utf-8"))
+    clear_auth_failure_marker(config_dir)
+    invalidate_agy_auth_caches(env=env, config_dir=config_dir)
+
+
+def _mark_consumer_onboarding_complete(
+    config_dir: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    tier_id: str | None = None,
+    tier_name: str | None = None,
+) -> None:
+    """Record an explicitly allowed consumer/personal sign-in without marking enterprise verified."""
     onboarding_file = config_dir / "cache" / "onboarding.json"
     existing: dict[str, Any] = {}
     if onboarding_file.is_file():
@@ -1014,19 +1632,15 @@ def _mark_enterprise_onboarding_complete(config_dir: Path, *, env: Mapping[str, 
             existing = {}
     existing.update(
         {
-            "consumerOnboardingComplete": False,
-            "enterpriseOnboardingComplete": True,
-            "previousAuthMethod": "gcp",
+            "consumerOnboardingComplete": True,
+            "enterpriseOnboardingComplete": False,
+            "previousAuthMethod": "consumer",
         }
     )
-    # agy resolved the license for the project in its settings.json; record it, not an older one.
-    try:
-        settings = json.loads((config_dir / "settings.json").read_text(encoding="utf-8"))
-        project = settings.get("gcp", {}).get("project") if isinstance(settings, dict) else None
-        if project:
-            existing["cloudaicompanionProject"] = str(project)
-    except (OSError, ValueError, AttributeError):
-        pass
+    existing.pop("cloudaicompanionProject", None)
+    if tier_id:
+        existing["tierId"] = str(tier_id)
+        existing["tierName"] = str(tier_name or tier_id)
     _atomic_write_private(onboarding_file, (json.dumps(existing, indent=2) + "\n").encode("utf-8"))
     clear_auth_failure_marker(config_dir)
     invalidate_agy_auth_caches(env=env, config_dir=config_dir)
@@ -1363,20 +1977,13 @@ def start_two_step_login(
         # On a local desktop, agy's own browser sign-in records the license even when the token
         # goes to the OS keychain. 90s, not longer: agent shells (Claude Code's Bash tool) kill
         # commands after ~120s by default, and the user must see the error, not a killed command.
-        signed_in, browser_error = _browser_sign_in(agy_bin, source, explicit_proj, 90.0)
+        signed_in, browser_error = _browser_sign_in(agy_bin, source, explicit_proj, 90.0, force=force)
         if signed_in:
             return {"ok": True, "signed_in": True, "method": "browser"}
         if no_fallback:
             # macOS/Windows: a pasted code would save to the same keychain, where the license
             # can't be recorded, so a link could only fail. Say what went wrong instead.
-            return {
-                "ok": False,
-                "error": (
-                    f"Browser sign-in didn't finish ({browser_error}). Run `/cc-agy-plugin:login` again and "
-                    "complete the sign-in in the browser window that opens"
-                    + (f" (seat project '{explicit_proj}' unchanged until it succeeds)." if explicit_proj else ".")
-                ),
-            }
+            return {"ok": False, "error": _format_browser_signin_failure(browser_error, explicit_proj=explicit_proj)}
         # Linux desktop (remote display, slow SSO): fall back to the link; agy falls back to the
         # token file there, which the plugin can check.
         fallback_note = f"The browser sign-in didn't finish ({browser_error}), so here is a link instead."
@@ -1692,13 +2299,13 @@ def run_interactive_or_url_login(
     no_fallback = _keychain_without_fallback(source)
     if no_fallback or (can_use_local_browser_loopback(source) and not _env_truthy(source, "CC_AGY_FORCE_URL_LOGIN")):
         print("Opening your browser for Gemini Enterprise sign-in...", flush=True)
-        ok, reason = _browser_sign_in(agy_bin, source, explicit_proj, browser_timeout_seconds)
+        ok, reason = _browser_sign_in(agy_bin, source, explicit_proj, browser_timeout_seconds, force=force)
         browser_reason = reason
         if ok:
             print("Signed in to Gemini Enterprise.")
             return 0
         if no_fallback:
-            print(f"Browser sign-in didn't finish ({reason}). Run `/cc-agy-plugin:login` to try again.")
+            print(_format_browser_signin_failure(reason, explicit_proj=explicit_proj))
             return 1
         print(f"Browser sign-in didn't finish ({reason}); showing a link instead.", flush=True)
 
@@ -1817,12 +2424,201 @@ def _apply_host_settings_to_environ() -> None:
             os.environ[key] = str(value)
 
 
+_LIVE_STATUS_TOKEN_RE = re.compile(
+    r"(?:"
+    r"Bearer\s+[^\s\"',}&]+"
+    r"""|["']?Authorization["']?\s*[:=]\s*["']?Basic\s+[A-Za-z0-9+/=_-]{4,}["']?"""
+    r"|ya29\.[A-Za-z0-9._-]+"
+    r"|1//[A-Za-z0-9._-]{10,}"
+    r"|4/0[A-Za-z0-9._-]{10,}"
+    r"|GOCSPX-[A-Za-z0-9._-]{8,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|sk-[A-Za-z0-9_-]{16,}"
+    r"|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{2,}"
+    r")",
+    re.IGNORECASE,
+)
+_LIVE_STATUS_KV_SECRET_RE = re.compile(
+    r"""(["']?(?:(?:access|refresh|id|oauth|auth|session|bearer)[_-]?token|client[_-]?secret|x-goog-api-key|api[_-]?key|password|passwd|secret)["']?\s*[:=]\s*["']?)(?:(?:Bearer|Basic)\s+)?([^\s"',}&]+)""",
+    re.IGNORECASE,
+)
+_LIVE_STATUS_BARE_TOKEN_RE = re.compile(
+    r"""(["']?\btoken["']?\s*[:=]\s*["']?)([^\s"',}&]{8,})""",
+    re.IGNORECASE,
+)
+_LIVE_STATUS_BENIGN_TOKEN_VALUES: frozenset[str] = frozenset(
+    {"<redacted>", "valid", "active", "expired", "missing", "present", "unknown", "configured", "unconfigured"}
+)
+_LIVE_STATUS_QUERY_SECRET_RE = re.compile(
+    r"""([?&#](?:state|code|access_token|refresh_token|id_token|token|key)=)([^&#\s"'<>]+)""",
+    re.IGNORECASE,
+)
+
+
+def _redact_live_status_output(text: str) -> str:
+    """Scrub bearer/basic auth, refresh tokens, JWTs, OAuth codes, API keys, and URL params."""
+    scrubbed = _LIVE_STATUS_QUERY_SECRET_RE.sub(r"\1<redacted>", text)
+    scrubbed = _LIVE_STATUS_KV_SECRET_RE.sub(r"\1<redacted>", scrubbed)
+    scrubbed = _LIVE_STATUS_BARE_TOKEN_RE.sub(
+        lambda m: m.group(0) if m.group(2).lower() in _LIVE_STATUS_BENIGN_TOKEN_VALUES else f"{m.group(1)}<redacted>",
+        scrubbed,
+    )
+    return _LIVE_STATUS_TOKEN_RE.sub("<redacted>", scrubbed)
+
+
+def _probe_agy_live_login_status(agy_bin: str, env: Mapping[str, str], *, timeout_seconds: float = 10.0) -> dict[str, Any]:
+    """Run `agy login --status` when supported and return a redacted status dict."""
+    try:
+        proc = subprocess.run(
+            [agy_bin, "login", "--status"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+            check=False,
+            env=_login_child_env(env),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"supported": False, "ok": False, "output": _redact_live_status_output(str(exc))[:500]}
+    stdout_clean = (proc.stdout or "").strip()
+    stderr_clean = (proc.stderr or "").strip()
+    if proc.returncode != 0 and stdout_clean and stderr_clean:
+        combined = f"{stdout_clean}\n{stderr_clean}"
+    else:
+        combined = stdout_clean or stderr_clean
+    redacted = _redact_live_status_output(combined)
+    lower = redacted.lower()
+    unsupported = proc.returncode != 0 and any(
+        hint in lower for hint in ("unknown command", "unknown flag", "flag provided but not defined", "usage:")
+    )
+    return {
+        "supported": not unsupported,
+        "ok": proc.returncode == 0,
+        "exit_code": proc.returncode,
+        "output": redacted[:500],
+    }
+
+
+def get_auth_status(env: Mapping[str, str] | None = None, *, live: bool = False) -> dict[str, Any]:
+    """Return active plugin auth mode and `agy` CLI sign-in/tier details without echoing secrets."""
+    from server.regions import resolve_auth_config, resolve_configured_auth_mode
+
+    source = dict(os.environ if env is None else env)
+    try:
+        configured_mode = resolve_configured_auth_mode(env=source) or "auto"
+    except ValueError as exc:
+        configured_mode = f"invalid ({exc})"
+    active_mode: str | None = None
+    active_project: str | None = None
+    active_location: str | None = None
+    auth_error: str | None = None
+    try:
+        resolved = resolve_auth_config(env=source)
+        active_mode = str(resolved.get("auth_mode") or "") or None
+        active_project = str(resolved.get("project") or "") or None
+        active_location = str(resolved.get("location") or "") or None
+    except ValueError as exc:
+        auth_error = str(exc)
+
+    agy = inspect_agy_cli_offline(source)
+    seat_project = agy.get("enterprise_project") or agy.get("companion_project")
+    if auth_error is not None:
+        status_ok = False
+        status_project = active_project
+        status_location = active_location
+        status_error: str | None = auth_error
+        status_remediation: str | None = None
+    elif active_mode == "gemini_enterprise":
+        status_ok = bool(agy.get("ok"))
+        status_project = seat_project or active_project
+        status_location = agy.get("enterprise_location") or active_location
+        status_error = agy.get("error")
+        status_remediation = agy.get("remediation")
+    else:
+        status_ok = active_mode is not None
+        status_project = active_project
+        status_location = active_location
+        status_error = None if status_ok else agy.get("error")
+        status_remediation = None if status_ok else agy.get("remediation")
+
+    result: dict[str, Any] = {
+        "ok": status_ok,
+        "active_auth_mode": active_mode,
+        "configured_auth_mode": configured_mode,
+        "auth_mode_pinned": configured_mode != "auto" and not configured_mode.startswith("invalid"),
+        "project": status_project,
+        "location": status_location,
+        "agy_bin": agy.get("agy_bin"),
+        "agy_version": agy.get("version"),
+        "pinned_agy_version": agy.get("pinned_version"),
+        "signed_in": bool(agy.get("auth_configured")),
+        "tier_id": agy.get("tier_id"),
+        "tier_verified_enterprise": bool(agy.get("tier_verified_enterprise")),
+        "consumer_account_detected": bool(agy.get("consumer_account_detected")),
+        "adc_seat_enabled": bool(agy.get("adc_seat_enabled")),
+        "credential_source": agy.get("credential_source"),
+        "config_dir": agy.get("config_dir"),
+        "agy_project": seat_project,
+        "error": status_error,
+        "remediation": status_remediation,
+    }
+    if live and agy.get("agy_bin"):
+        result["agy_live_status"] = _probe_agy_live_login_status(str(agy["agy_bin"]), source)
+    return result
+
+
+def _format_auth_status_human(status: Mapping[str, Any]) -> str:
+    badge = "[OK]" if status.get("ok") else "[FAIL]"
+    active = status.get("active_auth_mode") or "unconfigured"
+    configured = status.get("configured_auth_mode") or "auto"
+    lines = [
+        f"{badge} cc-agy-plugin auth status",
+        f"  Plugin auth mode: {active} (configured: {configured})",
+    ]
+    if active != "gemini_enterprise" and status.get("project"):
+        lines.append(f"  Active project:   {status['project']}")
+    if status.get("agy_bin"):
+        ver = status.get("agy_version") or "unknown"
+        tier = status.get("tier_id") or "unknown"
+        proj = status.get("agy_project") or (status.get("project") if active == "gemini_enterprise" else None) or "unset"
+        lines.append(
+            f"  AGY CLI:          {status['agy_bin']} (version={ver}, signed_in={status.get('signed_in')}, "
+            f"tier={tier}, verified_enterprise={status.get('tier_verified_enterprise')}, project={proj})"
+        )
+        if status.get("credential_source"):
+            lines.append(f"  Credential store: {status['credential_source']}")
+    if isinstance(status.get("agy_live_status"), Mapping):
+        live_info = status["agy_live_status"]
+        live_out = str(live_info.get("output") or "").strip() or "no output"
+        lines.append(f"  agy login --status: {live_out}")
+    if status.get("error"):
+        lines.append(f"  Error:            {status['error']}")
+    if status.get("remediation"):
+        lines.append(f"  Fix:              {status['remediation']}")
+    lines.append(
+        "  Tip:              Run `agy login --status` or `/config` -> Billing Plan in `agy` "
+        "to inspect or switch the active `agy` account/plan."
+    )
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for `python3 -m server.agy_login` and `python3 server/agy_login.py`."""
     parser = argparse.ArgumentParser(description="Interactive Gemini Enterprise OAuth helper for cc-agy-plugin.")
     parser.add_argument("--start", action="store_true", help="Start a 2-step PKCE login and print JSON/text with URL.")
     parser.add_argument("--complete", metavar="CODE_OR_URL", help="Complete a waiting 2-step PKCE login with the code.")
-    parser.add_argument("--json", action="store_true", help="Format `--start` or `--complete` output as JSON.")
+    parser.add_argument("--json", action="store_true", help="Format `--start`, `--complete`, or `--status` output as JSON.")
+    parser.add_argument(
+        "--status",
+        action="store_true",
+        help="Show the active plugin auth mode, `agy` CLI sign-in state, tier, and project without signing in.",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="With `--status`, also run `agy login --status` to query `agy` directly.",
+    )
     parser.add_argument("--hold-daemon", metavar="STATE_DIR", help=argparse.SUPPRESS)
     parser.add_argument("--timeout", type=int, default=_DEFAULT_HOLD_TIMEOUT_SECONDS, help="Session timeout in seconds.")
     parser.add_argument(
@@ -1847,6 +2643,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.hold_daemon:
         return run_hold_daemon(Path(args.hold_daemon), timeout_seconds=args.timeout)
+
+    if args.status:
+        st = get_auth_status(live=bool(args.live))
+        if args.json:
+            print(json.dumps(st, indent=2))
+        else:
+            print(_format_auth_status_human(st))
+        return 0 if st.get("ok") else 1
 
     if args.heal:
         res = heal_enterprise_token()
