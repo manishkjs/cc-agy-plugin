@@ -1042,3 +1042,226 @@ def test_opencode_entry_file_exports_only_the_default_plugin_factory() -> None:
     source = (root / "opencode-plugin" / "index.ts").read_text(encoding="utf-8")
     export_lines = [line.strip() for line in source.splitlines() if line.lstrip().startswith("export ")]
     assert export_lines == ["export default CcAgyPlugin;"]
+
+
+def test_inspect_claude_managed_mcp_policy_rules(tmp_path: Path) -> None:
+    from server.doctor import _claude_managed_settings_dirs, inspect_claude_managed_mcp_policy
+
+    plugin_root = Path(__file__).resolve().parent.parent
+    resolved_script = str((plugin_root / "scripts" / "run_mcp_server.sh").resolve())
+
+    # OS default directory mapping.
+    assert _claude_managed_settings_dirs({}, platform_name="darwin") == [
+        Path("/Library/Application Support/ClaudeCode")
+    ]
+    assert _claude_managed_settings_dirs({}, platform_name="linux") == [Path("/etc/claude-code")]
+    win_dirs = _claude_managed_settings_dirs(
+        {"ProgramFiles": r"C:\Program Files", "ProgramData": r"C:\ProgramData"},
+        platform_name="win32",
+    )
+    assert [str(p) for p in win_dirs] == [
+        str(Path(r"C:\Program Files") / "ClaudeCode"),
+        str(Path(r"C:\ProgramData") / "ClaudeCode"),
+    ]
+
+    # Empty override disables detection.
+    assert inspect_claude_managed_mcp_policy(plugin_root, env={"CC_AGY_CLAUDE_MANAGED_SETTINGS_PATH": ""})["found"] is False
+    assert inspect_claude_managed_mcp_policy(plugin_root, env={"CC_AGY_CLAUDE_MANAGED_SETTINGS_DIR": ""})["found"] is False
+
+    policy_dir = tmp_path / "policy"
+    policy_dir.mkdir()
+    policy_file = policy_dir / "managed-settings.json"
+    env_dir = {"CC_AGY_CLAUDE_MANAGED_SETTINGS_DIR": str(policy_dir)}
+
+    # Remote-only allowlist under allowManagedMcpServersOnly blocks vertex.
+    policy_file.write_text(
+        json.dumps(
+            {
+                "allowManagedMcpServersOnly": True,
+                "allowedMcpServers": [
+                    {"serverUrl": "https://one.example.com/mcp"},
+                    {"serverUrl": "https://two.example.com/mcp"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = inspect_claude_managed_mcp_policy(plugin_root, env=env_dir)
+    assert res["found"] is True
+    assert res["blocks_plugin_mcp"] is True
+    assert res["reason"] == "allow_managed_mcp_servers_only"
+    assert res["allowed_entry_count"] == 2
+    assert res["allowed_command_entry_count"] == 0
+    assert res["allowed_url_entry_count"] == 2
+    assert res["recommended_server_command"] == ["sh", resolved_script]
+
+    # Empty allowlist blocks vertex with count 0.
+    policy_file.write_text(json.dumps({"allowManagedMcpServersOnly": True, "allowedMcpServers": []}), encoding="utf-8")
+    res = inspect_claude_managed_mcp_policy(plugin_root, env=env_dir)
+    assert res["blocks_plugin_mcp"] is True
+    assert res["allowed_entry_count"] == 0
+
+    # Omitted allowlist with allowManagedMcpServersOnly blocks vertex with count None.
+    policy_file.write_text(json.dumps({"allowManagedMcpServersOnly": True}), encoding="utf-8")
+    res = inspect_claude_managed_mcp_policy(plugin_root, env=env_dir)
+    assert res["blocks_plugin_mcp"] is True
+    assert res["allowed_entry_count"] is None
+
+    # Non-boolean string "true" is ignored (strict bool check).
+    policy_file.write_text(json.dumps({"allowManagedMcpServersOnly": "true"}), encoding="utf-8")
+    assert inspect_claude_managed_mcp_policy(plugin_root, env=env_dir)["blocks_plugin_mcp"] is False
+
+    # Matching serverCommand allows vertex.
+    policy_file.write_text(
+        json.dumps(
+            {
+                "allowManagedMcpServersOnly": True,
+                "allowedMcpServers": [{"serverCommand": ["sh", resolved_script]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = inspect_claude_managed_mcp_policy(plugin_root, env=env_dir)
+    assert res["blocks_plugin_mcp"] is False
+    assert res["reason"] == "allowed_by_managed_policy"
+
+    # Matching serverName (short and plugin-qualified) allows vertex.
+    for name in ("vertex", "plugin:cc-agy-plugin:vertex"):
+        policy_file.write_text(
+            json.dumps({"allowManagedMcpServersOnly": True, "allowedMcpServers": [{"serverName": name}]}),
+            encoding="utf-8",
+        )
+        assert inspect_claude_managed_mcp_policy(plugin_root, env=env_dir)["blocks_plugin_mcp"] is False
+
+    # deniedMcpServers takes precedence over allowedMcpServers.
+    policy_file.write_text(
+        json.dumps(
+            {
+                "allowManagedMcpServersOnly": True,
+                "allowedMcpServers": [{"serverName": "vertex"}],
+                "deniedMcpServers": [{"serverName": "vertex"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = inspect_claude_managed_mcp_policy(plugin_root, env=env_dir)
+    assert res["blocks_plugin_mcp"] is True
+    assert res["reason"] == "denied_mcp_server"
+
+    # managed-settings.d drop-in can allow vertex or flip allowManagedMcpServersOnly to false.
+    policy_file.write_text(json.dumps({"allowManagedMcpServersOnly": True}), encoding="utf-8")
+    dropin_dir = policy_dir / "managed-settings.d"
+    dropin_dir.mkdir()
+    dropin_allow = dropin_dir / "10-allow.json"
+    dropin_allow.write_text(json.dumps({"allowedMcpServers": [{"serverName": "vertex"}]}), encoding="utf-8")
+    assert inspect_claude_managed_mcp_policy(plugin_root, env=env_dir)["blocks_plugin_mcp"] is False
+    dropin_allow.unlink()
+    dropin_off = dropin_dir / "20-disable.json"
+    dropin_off.write_text(json.dumps({"allowManagedMcpServersOnly": False}), encoding="utf-8")
+    res = inspect_claude_managed_mcp_policy(plugin_root, env=env_dir)
+    assert res["blocks_plugin_mcp"] is False
+    dropin_off.unlink()
+
+    # managed-mcp.json exemption when defining the plugin's vertex server.
+    managed_mcp = policy_dir / "managed-mcp.json"
+    managed_mcp.write_text(
+        json.dumps({"mcpServers": {"vertex": {"command": "sh", "args": [resolved_script]}}}),
+        encoding="utf-8",
+    )
+    res = inspect_claude_managed_mcp_policy(plugin_root, env=env_dir)
+    assert res["blocks_plugin_mcp"] is False
+    assert res["reason"] == "configured_in_managed_mcp_json"
+    managed_mcp.unlink()
+
+    # Malformed JSON records parse_errors without crashing or falsely blocking.
+    policy_file.write_text("{not valid json", encoding="utf-8")
+    res = inspect_claude_managed_mcp_policy(plugin_root, env=env_dir)
+    assert res["found"] is True
+    assert res["blocks_plugin_mcp"] is False
+    assert res.get("parse_errors")
+
+
+def test_doctor_reports_claude_managed_mcp_policy_block_and_suppresses_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server import doctor as doctor_mod
+    from server.doctor import format_doctor_human, run_doctor
+
+    plugin_root = Path(__file__).resolve().parent.parent
+    resolved_script = str((plugin_root / "scripts" / "run_mcp_server.sh").resolve())
+    expected_entry = json.dumps({"serverCommand": ["sh", resolved_script]})
+
+    fake_agy = _make_fake_agy(tmp_path / "bin" / "agy", "raise SystemExit(0)")
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    policy_file = tmp_path / "managed-settings.json"
+    policy_file.write_text(
+        json.dumps(
+            {
+                "allowManagedMcpServersOnly": True,
+                "allowedMcpServers": [{"serverUrl": "https://remote.example.com/mcp"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    base_env = {
+        "CC_AGY_AUTH_MODE": "gemini_enterprise",
+        "CC_AGY_CLI_BIN": str(fake_agy),
+        "CC_AGY_CLI_CONFIG_DIR": str(cfg_dir),
+        "ANTIGRAVITY_OAUTH_TOKEN": "oauth-token-1234567890",
+        "HOME": str(tmp_path),
+        "CC_AGY_DATA_DIR": str(tmp_path / "data"),
+        "CC_AGY_CLAUDE_MANAGED_SETTINGS_PATH": str(policy_file),
+    }
+
+    rep = run_doctor(tmp_path, env=base_env)
+    assert rep["healthy"] is False
+    assert rep["status"] == "error"
+    assert rep["claude_managed_policy"]["blocks_plugin_mcp"] is True
+    assert any("allowManagedMcpServersOnly" in item for item in rep["issues"])
+    assert any(expected_entry in item for item in rep["remediations"])
+    assert any("Do not rely on `/reload-plugins`" in item for item in rep["remediations"])
+    human = format_doctor_human(rep)
+    assert f"Claude policy:  BLOCKED by {policy_file}" in human
+    assert "allowedMcpServers=1, local_commands=0" in human
+
+    # When blocked inside Claude Code, SDK-reload remediation is suppressed (control: present when disabled).
+    monkeypatch.setattr(doctor_mod, "_module_available", lambda _name: False)
+    monkeypatch.setattr("server.runtime_env.python_has_module", lambda _py, _name: True)
+    sdk_env = {
+        **base_env,
+        "CC_AGY_AUTH_MODE": "api_key",
+        "GEMINI_API_KEY": "test-key-1234567890",
+        "CC_AGY_IN_MCP_SERVER": "1",
+        "CLAUDE_PLUGIN_ROOT": str(plugin_root),
+    }
+    sdk_rep = run_doctor(tmp_path, env=sdk_env)
+    assert "Run `/reload-plugins` (or restart Claude Code) to load them." not in sdk_rep["remediations"]
+    assert not any("then `/reload-plugins`." in item for item in sdk_rep["remediations"])
+    unblocked_sdk_rep = run_doctor(
+        tmp_path,
+        env={**sdk_env, "CC_AGY_CLAUDE_MANAGED_SETTINGS_PATH": ""},
+    )
+    assert "Run `/reload-plugins` (or restart Claude Code) to load them." in unblocked_sdk_rep["remediations"]
+
+    # Non-Claude MCP host gets a warning instead of failing healthy.
+    other_host_rep = run_doctor(tmp_path, env={**base_env, "CC_AGY_IN_MCP_SERVER": "1"})
+    assert other_host_rep["healthy"] is True
+    assert any("allowManagedMcpServersOnly" in item for item in other_host_rep["warnings"])
+    assert not any(expected_entry in item for item in other_host_rep["remediations"])
+
+    # Malformed policy surfaces a warning and "unreadable" summary line.
+    policy_file.write_text("{broken", encoding="utf-8")
+    bad_rep = run_doctor(tmp_path, env=base_env)
+    assert bad_rep["healthy"] is True
+    assert any("Could not parse Claude Code managed policy" in item for item in bad_rep["warnings"])
+    assert f"Claude policy:  unreadable ({policy_file})" in format_doctor_human(bad_rep)
+
+    # Allowed policy reports ok.
+    policy_file.write_text(
+        json.dumps({"allowManagedMcpServersOnly": True, "allowedMcpServers": [{"serverName": "vertex"}]}),
+        encoding="utf-8",
+    )
+    ok_rep = run_doctor(tmp_path, env=base_env)
+    assert ok_rep["healthy"] is True
+    assert f"Claude policy:  ok ({policy_file})" in format_doctor_human(ok_rep)

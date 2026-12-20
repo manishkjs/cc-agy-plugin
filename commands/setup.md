@@ -51,4 +51,4 @@ for candidate in "$ROOT" "$DATA/cc-agy-plugin/current" "$DATA/cc-agy-plugin/repo
 done
    sh "$ROOT/scripts/py.sh" "$ROOT/server/install.py" --doctor --human --auth <AUTH> [--project <ID>] [--base-url <URL>]
    ```
-   Then tell the user to run `/reload-plugins` in this session (and any other open tabs).
+   If doctor reports a Claude Code `managed-settings.json` policy block (`allowManagedMcpServersOnly` / `allowedMcpServers` / `deniedMcpServers`), show that block and its remediation directly instead of asking the user to reload or restart. Otherwise, tell the user to run `/reload-plugins` in this session (and any other open tabs).

@@ -10,12 +10,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shlex
 import shutil
 import sys
 from typing import Any
+
+_DOCTOR_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+if str(_DOCTOR_PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(_DOCTOR_PLUGIN_ROOT))
 
 from server.install import (
     expand_path_with_env,
@@ -54,6 +59,214 @@ def _module_available(module_name: str) -> bool:
         return importlib.util.find_spec(module_name) is not None
     except (ImportError, ValueError, AttributeError):
         return False
+
+
+_CLAUDE_PLUGIN_MCP_NAMES: frozenset[str] = frozenset(
+    {"vertex", "plugin:cc-agy-plugin:vertex", "cc-agy-plugin:vertex"}
+)
+
+
+def _claude_managed_settings_dirs(env: Mapping[str, str], platform_name: str | None = None) -> list[Path]:
+    """Return standard or overridden directories holding Claude Code's `managed-settings.json`."""
+    if "CC_AGY_CLAUDE_MANAGED_SETTINGS_DIR" in env:
+        raw_dir = (env.get("CC_AGY_CLAUDE_MANAGED_SETTINGS_DIR") or "").strip()
+        return [expand_path_with_env(raw_dir, env)] if raw_dir else []
+    plat = sys.platform if platform_name is None else platform_name
+    if plat == "darwin":
+        return [Path("/Library/Application Support/ClaudeCode")]
+    if plat == "win32":
+        program_files = (env.get("ProgramFiles") or r"C:\Program Files").strip()
+        program_data = (env.get("ProgramData") or r"C:\ProgramData").strip()
+        dirs = [Path(program_files) / "ClaudeCode"]
+        if program_data:
+            fallback = Path(program_data) / "ClaudeCode"
+            if fallback not in dirs:
+                dirs.append(fallback)
+        return dirs
+    return [Path("/etc/claude-code")]
+
+
+def _managed_mcp_entry_matches_plugin(entry: Mapping[str, Any], expected_scripts: frozenset[str]) -> bool:
+    """Return True when a Claude Code `allowedMcpServers`/`deniedMcpServers` entry matches `vertex`."""
+    raw_name = entry.get("serverName")
+    if isinstance(raw_name, str) and raw_name.strip() in _CLAUDE_PLUGIN_MCP_NAMES:
+        return True
+    raw_cmd = entry.get("serverCommand")
+    if isinstance(raw_cmd, list) and len(raw_cmd) == 2 and all(isinstance(part, str) for part in raw_cmd):
+        exe = raw_cmd[0].strip()
+        script = raw_cmd[1].strip()
+        if exe in ("sh", "/bin/sh") and script in expected_scripts:
+            return True
+    return False
+
+
+def _managed_mcp_json_has_plugin(managed_mcp_path: Path, expected_scripts: frozenset[str]) -> bool:
+    """Return True when an exclusive `managed-mcp.json` defines the plugin's `vertex` server."""
+    if not managed_mcp_path.is_file():
+        return False
+    try:
+        data = json.loads(managed_mcp_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    if not isinstance(data, Mapping):
+        return False
+    servers = data.get("mcpServers")
+    if not isinstance(servers, Mapping):
+        return False
+    for name, cfg in servers.items():
+        if not isinstance(name, str) or name.strip() not in _CLAUDE_PLUGIN_MCP_NAMES:
+            continue
+        if not isinstance(cfg, Mapping):
+            continue
+        cmd = cfg.get("command")
+        args = cfg.get("args")
+        if (
+            isinstance(cmd, str)
+            and cmd.strip() in ("sh", "/bin/sh")
+            and isinstance(args, list)
+            and len(args) == 1
+            and isinstance(args[0], str)
+            and args[0].strip() in expected_scripts
+        ):
+            return True
+    return False
+
+
+def inspect_claude_managed_mcp_policy(
+    plugin_root: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    platform_name: str | None = None,
+) -> dict[str, Any]:
+    """Inspect Claude Code's `managed-settings.json` for policies blocking the plugin's `vertex` MCP server."""
+    source = os.environ if env is None else env
+    script_path = plugin_root / "scripts" / "run_mcp_server.sh"
+    try:
+        resolved_script = str(script_path.resolve())
+    except OSError:
+        resolved_script = str(script_path)
+    expected_scripts = frozenset(
+        {
+            str(script_path),
+            resolved_script,
+            "${CLAUDE_PLUGIN_ROOT}/scripts/run_mcp_server.sh",
+        }
+    )
+    recommended_command = ["sh", resolved_script]
+
+    candidate_files: list[Path] = []
+    managed_mcp_files: list[Path] = []
+    if "CC_AGY_CLAUDE_MANAGED_SETTINGS_PATH" in source:
+        raw_path = (source.get("CC_AGY_CLAUDE_MANAGED_SETTINGS_PATH") or "").strip()
+        if raw_path:
+            p = expand_path_with_env(raw_path, source)
+            candidate_files.append(p)
+            managed_mcp_files.append(p.parent / "managed-mcp.json")
+    else:
+        for base_dir in _claude_managed_settings_dirs(source, platform_name=platform_name):
+            main_file = base_dir / "managed-settings.json"
+            dropin_dir = base_dir / "managed-settings.d"
+            found_in_dir = False
+            if main_file.is_file():
+                candidate_files.append(main_file)
+                found_in_dir = True
+            if dropin_dir.is_dir():
+                try:
+                    dropins = sorted(p for p in dropin_dir.glob("*.json") if p.is_file())
+                except OSError:
+                    dropins = []
+                if dropins:
+                    candidate_files.extend(dropins)
+                    found_in_dir = True
+            managed_mcp_files.append(base_dir / "managed-mcp.json")
+            if found_in_dir:
+                break
+
+    existing_files = [p for p in candidate_files if p.is_file()]
+    if not existing_files:
+        return {
+            "found": False,
+            "blocks_plugin_mcp": False,
+            "reason": None,
+            "recommended_server_command": recommended_command,
+        }
+
+    allow_managed_only = False
+    allow_managed_only_source: str | None = None
+    has_allowed_list = False
+    allowed_entries: list[Mapping[str, Any]] = []
+    denied_entries: list[Mapping[str, Any]] = []
+    parse_errors: list[str] = []
+    files_read: list[str] = []
+
+    for policy_file in existing_files:
+        try:
+            data = json.loads(policy_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            parse_errors.append(f"{policy_file}: {type(exc).__name__}: {exc}")
+            continue
+        if not isinstance(data, Mapping):
+            parse_errors.append(f"{policy_file}: expected JSON object")
+            continue
+        files_read.append(str(policy_file))
+        raw_only = data.get("allowManagedMcpServersOnly")
+        if isinstance(raw_only, bool):
+            allow_managed_only = raw_only
+            allow_managed_only_source = str(policy_file) if raw_only else None
+        raw_allowed = data.get("allowedMcpServers")
+        if isinstance(raw_allowed, list):
+            has_allowed_list = True
+            allowed_entries.extend(item for item in raw_allowed if isinstance(item, Mapping))
+        raw_denied = data.get("deniedMcpServers")
+        if isinstance(raw_denied, list):
+            denied_entries.extend(item for item in raw_denied if isinstance(item, Mapping))
+
+    allowed_command_count = sum(
+        1 for entry in allowed_entries if isinstance(entry.get("serverCommand"), list) and entry["serverCommand"]
+    )
+    allowed_url_count = sum(
+        1 for entry in allowed_entries if isinstance(entry.get("serverUrl"), str) and entry["serverUrl"].strip()
+    )
+    matches_denied = any(_managed_mcp_entry_matches_plugin(entry, expected_scripts) for entry in denied_entries)
+    matches_allowed = any(_managed_mcp_entry_matches_plugin(entry, expected_scripts) for entry in allowed_entries)
+    in_managed_mcp = any(_managed_mcp_json_has_plugin(p, expected_scripts) for p in managed_mcp_files)
+
+    blocks_plugin_mcp = False
+    reason: str | None = None
+    if matches_denied:
+        blocks_plugin_mcp = True
+        reason = "denied_mcp_server"
+    elif allow_managed_only:
+        if matches_allowed:
+            reason = "allowed_by_managed_policy"
+        elif in_managed_mcp:
+            reason = "configured_in_managed_mcp_json"
+        else:
+            blocks_plugin_mcp = True
+            reason = "allow_managed_mcp_servers_only"
+    elif has_allowed_list and not matches_allowed and not in_managed_mcp:
+        blocks_plugin_mcp = True
+        reason = "not_in_allowed_mcp_servers"
+
+    primary_path = allow_managed_only_source or (files_read[0] if files_read else str(existing_files[0]))
+    return {
+        "found": True,
+        "path": primary_path,
+        "files_read": files_read,
+        "allow_managed_mcp_servers_only": allow_managed_only,
+        "has_allowed_mcp_servers": has_allowed_list,
+        "allowed_entry_count": len(allowed_entries) if has_allowed_list else None,
+        "allowed_command_entry_count": allowed_command_count if has_allowed_list else None,
+        "allowed_url_entry_count": allowed_url_count if has_allowed_list else None,
+        "denied_entry_count": len(denied_entries),
+        "matches_allowed": matches_allowed,
+        "matches_denied": matches_denied,
+        "configured_in_managed_mcp_json": in_managed_mcp,
+        "blocks_plugin_mcp": blocks_plugin_mcp,
+        "reason": reason,
+        "recommended_server_command": recommended_command,
+        **({"parse_errors": parse_errors} if parse_errors else {}),
+    }
 
 
 def _default_adc_candidates(env: Mapping[str, str]) -> list[Path]:
@@ -715,21 +928,93 @@ def run_doctor(
     disk_agy = live_agy or python_has_module(sdk_py, "google.antigravity")
     # Inside the MCP server only imports count. A one-shot CLI doctor isn't the server: the next
     # server start re-execs into `sdk_py`, so packages present there count too.
+    plugin_root = Path(__file__).resolve().parent.parent
+    has_explicit_policy_override = (
+        "CC_AGY_CLAUDE_MANAGED_SETTINGS_PATH" in raw_env
+        or "CC_AGY_CLAUDE_MANAGED_SETTINGS_DIR" in raw_env
+    )
+    is_claude_env = any(
+        (raw_env.get(k) or "").strip() for k in ("CLAUDE_PLUGIN_ROOT", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_ENTRYPOINT")
+    )
     in_mcp_server = (active_env.get("CC_AGY_IN_MCP_SERVER") or "") == "1"
     has_genai = live_genai or (disk_genai and not in_mcp_server)
     has_agy = live_agy or (disk_agy and not in_mcp_server)
     has_ctx = _module_available("ctx.sdk") or python_has_module(sdk_py, "ctx.sdk")
     cli_only_enterprise = (active_auth_mode == "gemini_enterprise") or cli_detected_unsigned
-    plugin_root = Path(__file__).resolve().parent.parent
+    skip_system_managed_policy = not has_explicit_policy_override and bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    claude_configured_or_active = bool(
+        has_explicit_policy_override
+        or is_claude_env
+        or (resolve_home_dir(active_env) / ".claude").is_dir()
+    )
+    claude_managed_policy: dict[str, Any] | None = None
+    claude_mcp_blocked = False
+    if not skip_system_managed_policy and claude_configured_or_active:
+        policy_probe = inspect_claude_managed_mcp_policy(plugin_root, env=raw_env)
+        if policy_probe.get("found"):
+            claude_managed_policy = policy_probe
+            parse_errors = policy_probe.get("parse_errors")
+            if isinstance(parse_errors, list) and parse_errors:
+                warnings.append(
+                    "Could not parse Claude Code managed policy file(s): " + "; ".join(str(e) for e in parse_errors)
+                )
+            if policy_probe.get("blocks_plugin_mcp"):
+                non_claude_mcp_host = in_mcp_server and not is_claude_env
+                claude_mcp_blocked = not non_claude_mcp_host
+                policy_path = str(policy_probe.get("path") or "managed-settings.json")
+                reason = str(policy_probe.get("reason") or "")
+                rec_entry_json = json.dumps({"serverCommand": policy_probe.get("recommended_server_command") or []})
+                if reason == "denied_mcp_server":
+                    detail = f"Claude Code managed policy at `{policy_path}` denies the `vertex` MCP server via `deniedMcpServers`."
+                elif reason == "allow_managed_mcp_servers_only":
+                    count = policy_probe.get("allowed_entry_count")
+                    cmd_count = policy_probe.get("allowed_command_entry_count")
+                    if isinstance(count, int):
+                        detail = (
+                            f"Claude Code managed policy at `{policy_path}` sets `\"allowManagedMcpServersOnly\": true` "
+                            f"(`allowedMcpServers` has {count} entries, {cmd_count or 0} local `serverCommand` entries, "
+                            "none matching `vertex`)."
+                        )
+                    else:
+                        detail = (
+                            f"Claude Code managed policy at `{policy_path}` sets `\"allowManagedMcpServersOnly\": true` "
+                            "without allowing `vertex`."
+                        )
+                else:
+                    detail = (
+                        f"Claude Code managed policy at `{policy_path}` restricts `allowedMcpServers` "
+                        "and does not include the `vertex` MCP server."
+                    )
+                msg = (
+                    f"{detail} Even if `/reload-plugins` shows 1 plugin MCP server from `.mcp.json` and the server "
+                    "starts by hand, Claude Code silently filters out `vertex` (reloading or restarting will not load it)."
+                )
+                if non_claude_mcp_host:
+                    warnings.append(msg)
+                else:
+                    issues.append(msg)
+                    remediations.append(
+                        f"Ask your IT / Claude Code policy administrator to add `{rec_entry_json}` to "
+                        "`allowedMcpServers` or assign a policy permitting local stdio MCP servers. "
+                        "Do not rely on `/reload-plugins` or restarting Claude Code. "
+                        "To use it right away without waiting, run on an unmanaged machine or run `agy` "
+                        "directly in your terminal."
+                    )
+
     install_hint = (
-        f"Run `sh {plugin_root}/scripts/py.sh {plugin_root}/server/install.py` "
-        "(it sets up the Python SDKs), then `/reload-plugins`."
+        f"Run `sh {plugin_root}/scripts/py.sh {plugin_root}/server/install.py` (it sets up the Python SDKs)."
+        if claude_mcp_blocked
+        else (
+            f"Run `sh {plugin_root}/scripts/py.sh {plugin_root}/server/install.py` "
+            "(it sets up the Python SDKs), then `/reload-plugins`."
+        )
     )
     if not cli_only_enterprise and (not has_genai or not has_agy) and disk_genai and disk_agy:
         issues.append(
             "The Python SDKs are installed but this MCP server started before they were ready."
         )
-        remediations.append("Run `/reload-plugins` (or restart Claude Code) to load them.")
+        if not claude_mcp_blocked:
+            remediations.append("Run `/reload-plugins` (or restart Claude Code) to load them.")
     else:
         if not has_genai and not cli_only_enterprise:
             issues.append("Python package `google-genai` is not installed.")
@@ -863,6 +1148,7 @@ def run_doctor(
         "strict_mode": strict_mode,
         "user_controls": user_controls,
         "mcp": mcp_info,
+        **({"claude_managed_policy": claude_managed_policy} if claude_managed_policy is not None else {}),
         "auth": auth_info,
         "sdks": sdk_info,
         "workspace": workspace_info,
@@ -902,6 +1188,21 @@ def format_doctor_human(report: Mapping[str, Any]) -> str:
         f"  Workspace:      {ws.get('workspace_root')} (git={ws.get('is_git_repo')}, runner={runner_display})",
         f"  Receipt store:  {store.get('data_dir')} (writable={store.get('writable')})",
     ]
+    policy = report.get("claude_managed_policy") if isinstance(report.get("claude_managed_policy"), Mapping) else None
+    if policy and policy.get("found"):
+        p_path = policy.get("path") or "managed-settings.json"
+        if policy.get("blocks_plugin_mcp"):
+            reason = policy.get("reason") or "blocked"
+            count = policy.get("allowed_entry_count")
+            cmd_count = policy.get("allowed_command_entry_count")
+            extra = f", allowedMcpServers={count}, local_commands={cmd_count or 0}" if isinstance(count, int) else ""
+            lines.insert(4, f"  Claude policy:  BLOCKED by {p_path} (reason={reason}{extra})")
+        elif policy.get("parse_errors"):
+            err_count = len(policy["parse_errors"])
+            label = "unreadable" if not policy.get("files_read") else f"ok ({err_count} parse error(s))"
+            lines.insert(4, f"  Claude policy:  {label} ({p_path})")
+        else:
+            lines.insert(4, f"  Claude policy:  ok ({p_path})")
     agy_cli = auth.get("agy_cli") if isinstance(auth.get("agy_cli"), Mapping) else None
     if agy_cli:
         sbx = agy_cli.get("worker_sandbox") if isinstance(agy_cli.get("worker_sandbox"), Mapping) else {}
