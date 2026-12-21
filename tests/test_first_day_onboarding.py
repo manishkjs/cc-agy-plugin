@@ -983,6 +983,37 @@ def test_install_claude_runs_all_four_commands_including_updates(
     assert [bool(run.get("optional")) for run in result["runs"]] == [False, True, False, True]
 
 
+def test_install_claude_never_passes_terminal_stdin_to_claude_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # quickstart runs the wizard with stdin=/dev/tty; Bun-based `claude` fails with
+    # "EINVAL: invalid argument, kqueue" on macOS if it inherits that, so stdin must be /dev/null.
+    stdin_log = tmp_path / "stdin.log"
+    fake_claude, _ = _write_fake_claude_cli(
+        tmp_path,
+        f"with open({str(stdin_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(str(os.path.samestat(os.fstat(0), os.stat(os.devnull))) + '\\n')\n"
+        "print('ok')\n",
+    )
+    monkeypatch.setattr(install.shutil, "which", lambda name: str(fake_claude) if name == "claude" else None)
+
+    # Stand in for /dev/tty: point this process's fd 0 at a regular file so inheritance is detectable.
+    fake_tty = tmp_path / "fake_tty"
+    fake_tty.write_text("", encoding="utf-8")
+    saved_stdin = os.dup(0)
+    tty_fd = os.open(fake_tty, os.O_RDONLY)
+    try:
+        os.dup2(tty_fd, 0)
+        result = install.install_claude(dry_run=False, profile="balanced", auth_mode="gemini-enterprise")
+    finally:
+        os.dup2(saved_stdin, 0)
+        os.close(saved_stdin)
+        os.close(tty_fd)
+
+    assert result["status"] == "installed"
+    assert stdin_log.read_text(encoding="utf-8").split() == ["True"] * 4
+
+
 def test_install_claude_tolerates_unsupported_update_commands_and_handles_install_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
