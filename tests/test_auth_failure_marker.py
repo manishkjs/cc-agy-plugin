@@ -1789,3 +1789,120 @@ def test_agy_login_status_and_doctor_human_show_active_auth_mode(
     assert "project=proj-alpha" in human
     assert "verified_enterprise=True" in human
     assert "source=token_file" in human
+
+
+def test_consumer_reauth_auto_forces_logout_and_clears_stale_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unified agy 1.6.1+ silently reuses cached consumer auth unless ACP logout precedes authenticate."""
+    from server import agy_cli, agy_login
+
+    monkeypatch.setattr(agy_login, "_keychain_without_fallback", lambda _src: True)
+
+    agy_161_methods = [
+        {"id": "oauth-personal", "name": "Continue with Google"},
+        {"id": "gemini-api-key", "name": "Gemini API key"},
+        {"id": "agent-platform", "name": "Gemini Enterprise Agent Platform"},
+    ]
+
+    # Stateful fake agy: before `logout` returns cached free-tier; after `logout` returns GE Standard.
+    def _make_stateful_agy(path: Path, log_path: Path) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"log_path = {str(log_path)!r}\n"
+            f"methods = {agy_161_methods!r}\n"
+            "args = sys.argv[1:]\n"
+            "if '--version' in args:\n"
+            "    print('1.6.1')\n"
+            "    sys.exit(0)\n"
+            "if '--help' in args:\n"
+            "    print('Antigravity CLI --output-format --mode')\n"
+            "    sys.exit(0)\n"
+            "logged_out = False\n"
+            "for line in sys.stdin:\n"
+            "    req = json.loads(line)\n"
+            "    with open(log_path, 'a', encoding='utf-8') as fh:\n"
+            "        fh.write(json.dumps(req) + '\\n')\n"
+            "    m, rid = req.get('method'), req.get('id')\n"
+            "    if m == 'initialize':\n"
+            "        res = {'protocolVersion': 1, 'authMethods': methods}\n"
+            "    elif m == 'logout':\n"
+            "        logged_out = True\n"
+            "        res = {}\n"
+            "    elif m == 'authenticate':\n"
+            "        tier = {'id': 'gcp-ge-standard-tier', 'name': 'GE'} if logged_out else {'id': 'free-tier', 'name': 'Free'}\n"
+            "        res = {'_meta': {'antigravity': {'tier': tier}}}\n"
+            "    else:\n"
+            "        res = {}\n"
+            "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': res}) + '\\n')\n"
+            "    sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+        return path
+
+    # 1. Both start_two_step_login (force=False) and run_interactive_or_url_login (force=False)
+    #    must send `logout` before `authenticate` when consumer_account_detected is True.
+    for entry_tag in ("two_step", "interactive"):
+        cfg = tmp_path / f"cfg-{entry_tag}"
+        (cfg / "cache").mkdir(parents=True)
+        (cfg / "cache" / "onboarding.json").write_text(json.dumps({"consumerOnboardingComplete": True}), encoding="utf-8")
+        rpc_log = tmp_path / f"rpc-{entry_tag}.jsonl"
+        agy_bin = _make_stateful_agy(tmp_path / f"bin-{entry_tag}" / "agy", rpc_log)
+        env = _env(tmp_path, cfg, agy_bin, CC_AGY_TOKEN_IN_KEYCHAIN="1")
+        env.pop("PYTEST_CURRENT_TEST", None)
+        if entry_tag == "two_step":
+            res = agy_login.start_two_step_login(env, force=False)
+            assert res["ok"] is True, res
+        else:
+            rc = agy_login.run_interactive_or_url_login(env=env, browser_timeout_seconds=10.0, force=False)
+            assert rc == 0
+        methods = [json.loads(ln)["method"] for ln in rpc_log.read_text(encoding="utf-8").splitlines()]
+        assert methods == ["initialize", "logout", "authenticate"], (entry_tag, methods)
+
+    # 2. When a consumer session is rejected and cleanup ACP logout succeeds, remove stale consumer
+    #    onboarding.json so offline inspection does not keep reporting auth_configured=True.
+    cfg_rej = tmp_path / "cfg-rej"
+    (cfg_rej / "cache").mkdir(parents=True)
+    (cfg_rej / "cache" / "onboarding.json").write_text(json.dumps({"consumerOnboardingComplete": True}), encoding="utf-8")
+    agy_rej = _make_fake_acp_login_agy(
+        tmp_path / "bin-rej" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={"_meta": {"antigravity": {"tier": {"id": "free-tier", "name": "Free"}}}},
+        logout_supported=True,
+    )
+    env_rej = _env(tmp_path, cfg_rej, agy_rej, CC_AGY_TOKEN_IN_KEYCHAIN="1")
+    ok_rej, reason_rej = agy_login.try_acp_business_browser_login(str(agy_rej), env=env_rej, timeout_seconds=10)
+    assert ok_rej is False
+    assert "free-tier" in reason_rej
+    assert "without an assigned Gemini Enterprise license" in reason_rej
+    assert not (cfg_rej / "cache" / "onboarding.json").exists()
+    assert agy_cli.inspect_agy_cli_offline(env_rej)["auth_configured"] is False
+
+    # 3. When cleanup ACP logout is unsupported (-32601) on non-force rejection, keep consumer
+    #    onboarding.json intact so offline status still reflects the active keychain session.
+    cfg_leg = tmp_path / "cfg-leg"
+    (cfg_leg / "cache").mkdir(parents=True)
+    (cfg_leg / "cache" / "onboarding.json").write_text(json.dumps({"consumerOnboardingComplete": True}), encoding="utf-8")
+    agy_leg = _make_fake_acp_login_agy(
+        tmp_path / "bin-leg" / "agy",
+        auth_methods=agy_161_methods,
+        accepted_methods=("oauth-personal",),
+        auth_result={"_meta": {"antigravity": {"tier": {"id": "free-tier", "name": "Free"}}}},
+        logout_supported=False,
+    )
+    env_leg = _env(tmp_path, cfg_leg, agy_leg, CC_AGY_TOKEN_IN_KEYCHAIN="1")
+    ok_leg, _ = agy_login.try_acp_business_browser_login(str(agy_leg), env=env_leg, timeout_seconds=10)
+    assert ok_leg is False
+    assert (cfg_leg / "cache" / "onboarding.json").is_file()
+
+    # 4. With CC_AGY_ALLOW_CONSUMER_AGY=1, a saved consumer session stays signed in without logout.
+    rpc_log_opt = tmp_path / "rpc-opt.jsonl"
+    agy_opt = _make_stateful_agy(tmp_path / "bin-opt" / "agy", rpc_log_opt)
+    env_opt = _env(tmp_path, cfg_leg, agy_opt, CC_AGY_TOKEN_IN_KEYCHAIN="1", CC_AGY_ALLOW_CONSUMER_AGY="1")
+    res_opt = agy_login.start_two_step_login(env_opt, force=False)
+    assert res_opt["ok"] is True and res_opt.get("already_signed_in") is True
+    assert not rpc_log_opt.exists()

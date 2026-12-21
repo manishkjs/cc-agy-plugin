@@ -950,9 +950,17 @@ def install_claude(
             break
     required_runs = [o for o in outputs if not o.get("optional")]
     result["runs"] = outputs
-    result["status"] = (
-        "installed" if required_runs and all(o["exit_code"] == 0 for o in required_runs) else "failed"
-    )
+    failed_runs = [o for o in required_runs if o["exit_code"] != 0]
+    if required_runs and not failed_runs:
+        result["status"] = "installed"
+    else:
+        result["status"] = "failed"
+        if failed_runs:
+            first = failed_runs[0]
+            detail = (first.get("output") or "").strip() or f"exit code {first['exit_code']}"
+            result["error"] = f"`{first['command']}` failed (exit {first['exit_code']}): {detail}"
+        else:
+            result["error"] = "No required Claude Code install commands completed."
     return result
 
 
@@ -3689,6 +3697,8 @@ def main(argv: list[str] | None = None) -> int:
             print('  Next: start `agy` in your repository and ask: "Run doctor to verify my Gemini setup."')
         else:
             print(f"\nClaude Code: {host['status']}")
+            if host.get("error"):
+                print(f"  ! {host['error']}")
             for cmd in host["commands"]:
                 print(f"  $ {cmd}")
             print(f"  or for one session: {host['fallback']}")

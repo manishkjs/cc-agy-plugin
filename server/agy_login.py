@@ -960,17 +960,18 @@ def try_acp_business_browser_login(
 
     overall_deadline = time.monotonic() + float(timeout_seconds)
 
-    def _best_effort_acp_logout(rpc_id: int) -> None:
+    def _best_effort_acp_logout(rpc_id: int) -> bool:
         if proc.stdin is None or proc.poll() is not None:
-            return
+            return False
         try:
             proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "method": "logout", "params": {}}) + "\n")
             proc.stdin.flush()
             # Use a dedicated 2s grace window so cleanup logout is not starved when authenticate
             # finishes close to `overall_deadline`.
-            _await_reply(rpc_id, time.monotonic() + 2.0)
+            logout_res, _logout_err = _await_reply(rpc_id, time.monotonic() + 2.0)
+            return logout_res is not None and not logout_res.get("error")
         except (OSError, ValueError):
-            pass
+            return False
 
     def _unlink_stale_token_if_needed() -> None:
         if (
@@ -1118,16 +1119,19 @@ def try_acp_business_browser_login(
                     else (ob_tier or auth_tier_id or auth_tier_name or "consumer")
                 )
                 if not allow_consumer:
+                    logged_out = _best_effort_acp_logout(next_id)
                     _clear_stale_enterprise_onboarding(
                         config_dir,
                         env=env,
-                        clear_token_file=bool(token_written_during_login or force),
+                        force_unlink=bool(logged_out or force),
+                        clear_token_file=bool(token_written_during_login or force or logged_out),
                     )
-                    _best_effort_acp_logout(next_id)
                     return (
                         False,
                         f"Signed in with a personal/consumer Google account (tier={tier_label}) "
-                        "instead of a licensed Gemini Enterprise seat. Run `/cc-agy-plugin:login --force` "
+                        "instead of a licensed Gemini Enterprise seat (a work account without an "
+                        "assigned Gemini Enterprise license, or with the free plan selected, also "
+                        "reports this tier). Run `/cc-agy-plugin:login --force` "
                         "(or `agy logout && agy login`) and select your Gemini Enterprise work account/plan.",
                     )
                 _unlink_stale_token_if_needed()
@@ -1977,7 +1981,11 @@ def start_two_step_login(
         # On a local desktop, agy's own browser sign-in records the license even when the token
         # goes to the OS keychain. 90s, not longer: agent shells (Claude Code's Bash tool) kill
         # commands after ~120s by default, and the user must see the error, not a killed command.
-        signed_in, browser_error = _browser_sign_in(agy_bin, source, explicit_proj, 90.0, force=force)
+        # On unified-login agy builds (1.6.1+), authenticate(oauth-personal) silently reuses a
+        # saved consumer session unless ACP logout runs first, so force re-auth when switching
+        # away from a detected consumer session.
+        browser_force = bool(force or status.get("consumer_account_detected"))
+        signed_in, browser_error = _browser_sign_in(agy_bin, source, explicit_proj, 90.0, force=browser_force)
         if signed_in:
             return {"ok": True, "signed_in": True, "method": "browser"}
         if no_fallback:
@@ -2299,7 +2307,8 @@ def run_interactive_or_url_login(
     no_fallback = _keychain_without_fallback(source)
     if no_fallback or (can_use_local_browser_loopback(source) and not _env_truthy(source, "CC_AGY_FORCE_URL_LOGIN")):
         print("Opening your browser for Gemini Enterprise sign-in...", flush=True)
-        ok, reason = _browser_sign_in(agy_bin, source, explicit_proj, browser_timeout_seconds, force=force)
+        browser_force = bool(force or status.get("consumer_account_detected"))
+        ok, reason = _browser_sign_in(agy_bin, source, explicit_proj, browser_timeout_seconds, force=browser_force)
         browser_reason = reason
         if ok:
             print("Signed in to Gemini Enterprise.")

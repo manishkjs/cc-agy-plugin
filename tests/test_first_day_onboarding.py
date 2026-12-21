@@ -1001,6 +1001,7 @@ def test_install_claude_tolerates_unsupported_update_commands_and_handles_instal
     res_old = install.install_claude(dry_run=False, profile="balanced", auth_mode="gemini-enterprise")
     old_calls = [json.loads(line) for line in old_log.read_text(encoding="utf-8").splitlines()]
     assert res_old["status"] == "installed"
+    assert "error" not in res_old
     assert len(old_calls) == 4
     assert res_old["runs"][1]["optional"] is True and res_old["runs"][1]["exit_code"] == 2
     assert res_old["runs"][3]["optional"] is True and res_old["runs"][3]["exit_code"] == 2
@@ -1042,4 +1043,7 @@ def test_install_claude_tolerates_unsupported_update_commands_and_handles_instal
     res_fail = install.install_claude(dry_run=False, profile="balanced", auth_mode="gemini-enterprise")
     fail_calls = [json.loads(line) for line in fail_log.read_text(encoding="utf-8").splitlines()]
     assert res_fail["status"] == "failed"
+    assert "plugin install" in res_fail["error"]
+    assert "exit 1" in res_fail["error"]
+    assert "install boom" in res_fail["error"]
     assert not any(c[:2] == ["plugin", "update"] for c in fail_calls)
