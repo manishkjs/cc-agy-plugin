@@ -333,11 +333,14 @@ def _write_managed_text_with_backup(
 ) -> tuple[bool, Path | None]:
     """Write UTF-8 `text` to `dst`, backing up differing existing bytes verbatim.
 
-    If `dst` is a file symlink whose content differs (or is dangling), unlinks the symlink before
-    writing so external targets are never modified in place.
+    Refuses directory destinations (including symlinks to directories). If `dst` is a file symlink
+    whose content differs (or is dangling), unlinks the symlink before writing so external targets
+    are never modified in place.
     """
     new_bytes = text.encode("utf-8")
     dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_dir():
+        raise IsADirectoryError(f"refusing to overwrite directory destination: {dst}")
     is_link = dst.is_symlink()
     existing_bytes = dst.read_bytes() if dst.is_file() else None
     if existing_bytes == new_bytes:
@@ -621,10 +624,10 @@ def upsert_codex_server_block(config_text: str, block: str, *, name: str = DEFAU
 
 
 def _write_private(path: Path, text: str, mode: int = 0o600) -> None:
-    """Write `text` to `path`, creating it with `mode` and tightening regular files (never symlink targets) to `mode`."""
+    """Write UTF-8 `text` to `path` with LF newlines, creating it with `mode` and tightening regular files to `mode`."""
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(text)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(text.encode("utf-8"))
     if not path.is_symlink():
         os.chmod(path, mode)
 

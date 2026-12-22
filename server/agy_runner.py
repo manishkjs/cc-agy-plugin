@@ -676,6 +676,23 @@ def extract_sqlite_session_telemetry(save_dir: str | Path | None) -> dict[str, A
     return out
 
 
+def _is_sdk_stream_cancel(exc: asyncio.CancelledError) -> bool:
+    """Return True when `exc` is an SDK stream cancellation rather than a task cancel or timeout."""
+    try:
+        from google.antigravity import types as ag_types
+
+        cancel_cls = ag_types.AntigravityCancelledError
+    except (ImportError, AttributeError):
+        return False
+    if not isinstance(exc, cancel_cls):
+        return False
+    if sys.version_info >= (3, 11):
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            return False
+    return True
+
+
 async def drain_response_streams(
     resp: Any,
     tool_calls_out: list[dict[str, Any]],
@@ -694,7 +711,10 @@ async def drain_response_streams(
             elif hasattr(tc_stream, "__iter__"):
                 for tc in tc_stream:
                     tool_calls_out.append(_serialize_tool_call(tc))
-        except (Exception, asyncio.CancelledError):
+        except asyncio.CancelledError as exc:
+            if not _is_sdk_stream_cancel(exc):
+                raise
+        except Exception:  # allow-silent-except: best-effort tool-call stream drain
             pass
 
     th_stream = getattr(resp, "thoughts", None)
@@ -706,7 +726,10 @@ async def drain_response_streams(
             elif hasattr(th_stream, "__iter__"):
                 for th in th_stream:
                     thoughts_out.append(str(getattr(th, "text", th)))
-        except (Exception, asyncio.CancelledError):
+        except asyncio.CancelledError as exc:
+            if not _is_sdk_stream_cancel(exc):
+                raise
+        except Exception:  # allow-silent-except: best-effort thought stream drain
             pass
 
 

@@ -112,7 +112,9 @@ def test_metadata_request_sends_flavor_header_and_rejects_redirects() -> None:
     assert flavors == ["Google", "Google"]
 
 
-def test_host_installers_back_up_existing_custom_skill_before_replacing(tmp_path: Path) -> None:
+def test_host_installers_back_up_existing_custom_skill_before_replacing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from server import install
 
     cases = [
@@ -190,3 +192,32 @@ def test_host_installers_back_up_existing_custom_skill_before_replacing(tmp_path
         assert not link_path.is_symlink(), host
         assert ext_target.read_bytes() == b"external dotfile\r\n", host
         assert Path(res["skill_backup_path"]).read_bytes() == b"external dotfile\r\n", host
+
+    # Simulated Windows text-mode os.fdopen must not cause repeated backups on unchanged reinstalls.
+    win_agy = tmp_path / "win_agy"
+    orig_fdopen = os.fdopen
+
+    def _win_fdopen(fd: int, mode: str = "r", *args: object, **kwargs: object) -> object:
+        if "b" not in mode and "newline" not in kwargs:
+            kwargs["newline"] = "\r\n"
+        return orig_fdopen(fd, mode, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "fdopen", _win_fdopen)
+    first_win = install.install_agy(agy_config_dir=win_agy, auth_mode="api_key")
+    second_win = install.install_agy(agy_config_dir=win_agy, auth_mode="api_key")
+    monkeypatch.undo()
+    assert first_win["status"] == "installed"
+    assert second_win["status"] == "unchanged"
+    assert "plugin_backup_paths" not in second_win
+
+    # Directory symlinks at managed destinations are refused without unlinking the symlink.
+    dir_link_cfg = tmp_path / "dir_link_agy"
+    target_dir = tmp_path / "notes_dir"
+    target_dir.mkdir()
+    skill_dir_link = dir_link_cfg / "skills" / "cc-agy-plugin" / "SKILL.md"
+    skill_dir_link.parent.mkdir(parents=True, exist_ok=True)
+    skill_dir_link.symlink_to(target_dir, target_is_directory=True)
+    with pytest.raises(IsADirectoryError):
+        install.install_agy(agy_config_dir=dir_link_cfg, auth_mode="api_key")
+    assert skill_dir_link.is_symlink()
+    assert target_dir.is_dir()

@@ -600,6 +600,45 @@ def test_prewalk_cancel_through_wait_for_survives_python_310_wrapping() -> None:
     assert asyncio.run(run_non_cancel_with_sdk_cancel_context()) == (False, False)
 
 
+def test_drain_response_streams_respects_wait_for_deadline_and_ignores_sdk_cancel() -> None:
+    import asyncio
+    import types
+
+    from google.antigravity import types as ag_types
+
+    from server.agy_runner import drain_response_streams
+
+    async def slow_stream(delay: float, item: Any) -> Any:
+        await asyncio.sleep(delay)
+        yield item
+
+    async def cancelled_stream() -> Any:
+        raise ag_types.AntigravityCancelledError("prewalk cancel")
+        yield {}
+
+    async def run_deadline() -> list[str]:
+        thoughts: list[str] = []
+        resp = types.SimpleNamespace(
+            tool_calls=slow_stream(1.0, {"name": "read_file"}),
+            thoughts=slow_stream(0.05, "should-not-run"),
+        )
+        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+            await asyncio.wait_for(drain_response_streams(resp, [], thoughts), timeout=0.01)
+        return thoughts
+
+    async def run_sdk_cancel() -> list[str]:
+        thoughts: list[str] = []
+        resp = types.SimpleNamespace(
+            tool_calls=cancelled_stream(),
+            thoughts=["kept-thought"],
+        )
+        await drain_response_streams(resp, [], thoughts)
+        return thoughts
+
+    assert asyncio.run(run_deadline()) == []
+    assert asyncio.run(run_sdk_cancel()) == ["kept-thought"]
+
+
 def test_run_sdk_worker_prewalk_handles_first_edit_and_propagates_external_cancel_during_drain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -617,11 +656,20 @@ def test_run_sdk_worker_prewalk_handles_first_edit_and_propagates_external_cance
     ws.mkdir()
     (ws / "a.py").write_text("x = 1\n", encoding="utf-8")
 
+    cancel_during_drain = {"enabled": False}
+
     class _FakeResp:
         def __init__(self, hooks: list[Any], parent: asyncio.Task[Any] | None) -> None:
             self._hooks = hooks
             self.parent = parent
             self.steps: list[Any] = []
+            self.tool_calls = self._iter_tool_calls() if cancel_during_drain["enabled"] else []
+
+        async def _iter_tool_calls(self) -> Any:
+            assert self.parent is not None
+            assert self.parent.cancel() is True
+            await asyncio.sleep(0.05)
+            yield {"name": "edit_file"}
 
         async def resolve(self) -> None:
             pre_hook, post_hook = self._hooks[0], self._hooks[1]
@@ -677,14 +725,8 @@ def test_run_sdk_worker_prewalk_handles_first_edit_and_propagates_external_cance
     assert out["stop_reason"] == "PREWALK_FIRST_EDIT"
     assert out.get("prewalk_first_edit_path") == "a.py"
 
-    # 2. External task cancellation during post-cancel stream draining is NOT swallowed.
-    async def _cancel_parent_during_drain(resp: Any, *args: object) -> None:
-        del args
-        assert resp.parent is not None
-        assert resp.parent.cancel() is True
-        await asyncio.sleep(0.05)
-
-    monkeypatch.setattr(agy_runner, "drain_response_streams", _cancel_parent_during_drain)
+    # 2. External task cancellation while the REAL drain_response_streams awaits is NOT swallowed.
+    cancel_during_drain["enabled"] = True
     with pytest.raises(TimeoutError, match="timed out or was cancelled"):
         asyncio.run(agy_runner._run_sdk_worker(req))
 
