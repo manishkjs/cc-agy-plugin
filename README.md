@@ -151,7 +151,7 @@ Every flag and environment variable is in the [configuration guide](guides/confi
 
 We evaluate changes on a 26-task cross-language suite (10 Python, 10 Go, 6 TypeScript). The previous benchmark table (measured on earlier pre-Gemini-4 models) has been retired while fresh runs on the current `gemini-4-hydrogen`, `gemini-4-neon`, and `gemini-4-carbon` lineup are collected. See [guides/benchmarks.md](guides/benchmarks.md) for the suite breakdown.
 
-Prefer video? Watch the [4m 30s walkthrough](assets/walkthrough.mp4).
+Prefer video? Watch the [4m 30s walkthrough](https://github.com/manishkjs/cc-agy-plugin/releases/download/v0.4.4/walkthrough.mp4).
 
 ---
 
