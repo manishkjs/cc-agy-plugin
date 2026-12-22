@@ -134,16 +134,59 @@ def test_host_installers_back_up_existing_custom_skill_before_replacing(tmp_path
     ]
     for host, runner, rel_skill in cases:
         cfg_dir = tmp_path / host
+        first = runner(cfg_dir)
+        assert first["status"] == "installed", host
+        assert "skill_backup_path" not in first, host
+        assert "plugin_backup_paths" not in first, host
+
+        # Reinstalling with no changes stays unchanged and writes no extra backups.
+        second = runner(cfg_dir)
+        assert second["status"] == "unchanged", host
+        assert "skill_backup_path" not in second, host
+
+        # Modifying only SKILL.md (including CRLF bytes) backs up exact bytes and reports installed.
         skill_path = cfg_dir / rel_skill
-        skill_path.parent.mkdir(parents=True, exist_ok=True)
-        skill_path.write_text("my custom skill\n", encoding="utf-8")
-
-        report = runner(cfg_dir)
-        backup = report.get("skill_backup_path")
+        skill_path.write_bytes(b"my custom skill\r\n")
+        third = runner(cfg_dir)
+        assert third["status"] == "installed", host
+        backup = third.get("skill_backup_path")
         assert backup, host
-        assert Path(backup).read_text(encoding="utf-8") == "my custom skill\n"
-        assert skill_path.read_text(encoding="utf-8") != "my custom skill\n"
+        assert Path(backup).read_bytes() == b"my custom skill\r\n"
+        assert skill_path.read_bytes() != b"my custom skill\r\n"
 
-        fresh_dir = tmp_path / f"{host}_fresh"
-        fresh_report = runner(fresh_dir)
-        assert "skill_backup_path" not in fresh_report, host
+    # Antigravity also backs up its plugin-local skill and reports installed when modified.
+    agy_dir = tmp_path / "agy"
+    plugin_skill = agy_dir / "plugins" / "cc-agy-plugin" / "skills" / "vertex" / "SKILL.md"
+    plugin_skill.write_bytes(b"custom plugin skill\r\n")
+    agy_reinstall = install.install_agy(agy_config_dir=agy_dir, auth_mode="api_key")
+    assert agy_reinstall["status"] == "installed"
+    plugin_backups = agy_reinstall.get("plugin_backup_paths") or []
+    assert any(Path(bp).read_bytes() == b"custom plugin skill\r\n" for bp in plugin_backups)
+
+    # Codex and Antigravity unlink symlinked SKILL.md instead of clobbering external targets.
+    for host, runner in (
+        (
+            "codex_link",
+            lambda d: install.install_codex(
+                name="agy",
+                profile="balanced",
+                auth_mode="api_key",
+                project=None,
+                location=None,
+                dry_run=False,
+                codex_home=d,
+            ),
+        ),
+        ("agy_link", lambda d: install.install_agy(agy_config_dir=d, auth_mode="api_key")),
+    ):
+        cfg_dir = tmp_path / host
+        ext_target = tmp_path / f"{host}_external.md"
+        ext_target.write_bytes(b"external dotfile\r\n")
+        link_path = cfg_dir / "skills" / "cc-agy-plugin" / "SKILL.md"
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        link_path.symlink_to(ext_target)
+        res = runner(cfg_dir)
+        assert res["status"] == "installed", host
+        assert not link_path.is_symlink(), host
+        assert ext_target.read_bytes() == b"external dotfile\r\n", host
+        assert Path(res["skill_backup_path"]).read_bytes() == b"external dotfile\r\n", host

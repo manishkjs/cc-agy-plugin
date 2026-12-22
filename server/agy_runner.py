@@ -2931,7 +2931,10 @@ async def _run_sdk_worker(request: dict[str, Any]) -> dict[str, Any]:
                             drain_response_streams(resp, tool_calls_log, thoughts_log),
                             timeout=3.0,
                         )
-                    except (Exception, asyncio.CancelledError):
+                    except asyncio.CancelledError as drain_exc:
+                        if not _is_own_prewalk_cancel(drain_exc, prewalk_state):
+                            raise
+                    except Exception:  # allow-silent-except: best-effort stream drain after prewalk cancel
                         pass
                 if not turn_usage_added:
                     turn_usage = extract_usage_from_session(agent_ref, resp)

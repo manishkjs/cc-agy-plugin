@@ -600,6 +600,95 @@ def test_prewalk_cancel_through_wait_for_survives_python_310_wrapping() -> None:
     assert asyncio.run(run_non_cancel_with_sdk_cancel_context()) == (False, False)
 
 
+def test_run_sdk_worker_prewalk_handles_first_edit_and_propagates_external_cancel_during_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    import google.antigravity as ag
+    from google.antigravity import types as ag_types
+
+    from server import agy_runner
+
+    if not hasattr(ag, "Agent"):
+        pytest.skip("requires full google-antigravity SDK runtime")
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    (ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    class _FakeResp:
+        def __init__(self, hooks: list[Any], parent: asyncio.Task[Any] | None) -> None:
+            self._hooks = hooks
+            self.parent = parent
+            self.steps: list[Any] = []
+
+        async def resolve(self) -> None:
+            pre_hook, post_hook = self._hooks[0], self._hooks[1]
+            await pre_hook.run(
+                context=None,
+                data=ag_types.ToolCall(name="edit_file", id="c1", args={"TargetFile": str(ws / "a.py")}),
+            )
+            await post_hook.run(
+                context=None,
+                data=ag_types.ToolResult(name="edit_file", id="c1", error=None),
+            )
+            await asyncio.sleep(0)
+            raise ag_types.AntigravityCancelledError("The request was cancelled by the client.")
+
+        async def text(self) -> str:
+            return ""
+
+    class _FakeConv:
+        async def cancel(self) -> None:
+            return None
+
+    class _FakeAgent:
+        def __init__(self, cfg: Any) -> None:
+            self._cfg = cfg
+            self.conversation = _FakeConv()
+            self._parent = asyncio.current_task()
+
+        async def __aenter__(self) -> _FakeAgent:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def chat(self, prompt: str) -> _FakeResp:
+            del prompt
+            return _FakeResp(self._cfg.hooks, self._parent)
+
+    monkeypatch.setattr(ag, "Agent", _FakeAgent)
+    monkeypatch.setattr(agy_runner, "_force_terminate_agent_process", lambda *a, **kw: None)
+
+    req = {
+        "workspace_dir": str(ws),
+        "prompts": ["edit a.py"],
+        "model": "gemini-4-carbon",
+        "api_key": "test-key",
+        "auth_mode": "api_key",
+        "timeout_seconds": 5.0,
+        "_prewalk_stop_on_first_edit": True,
+    }
+
+    # 1. Normal SDK prewalk first-edit handoff succeeds (including through Python 3.10 wait_for).
+    out = asyncio.run(agy_runner._run_sdk_worker(req))
+    assert out["stop_reason"] == "PREWALK_FIRST_EDIT"
+    assert out.get("prewalk_first_edit_path") == "a.py"
+
+    # 2. External task cancellation during post-cancel stream draining is NOT swallowed.
+    async def _cancel_parent_during_drain(resp: Any, *args: object) -> None:
+        del args
+        assert resp.parent is not None
+        assert resp.parent.cancel() is True
+        await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(agy_runner, "drain_response_streams", _cancel_parent_during_drain)
+    with pytest.raises(TimeoutError, match="timed out or was cancelled"):
+        asyncio.run(agy_runner._run_sdk_worker(req))
+
+
 def test_executor_phase_drops_the_guide_calls_from_the_shared_sqlite_trajectory() -> None:
     from server.agy_runner import drop_sqlite_baseline
 
