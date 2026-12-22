@@ -676,21 +676,46 @@ def extract_sqlite_session_telemetry(save_dir: str | Path | None) -> dict[str, A
     return out
 
 
-def _is_sdk_stream_cancel(exc: asyncio.CancelledError) -> bool:
-    """Return True when `exc` is an SDK stream cancellation rather than a task cancel or timeout."""
-    try:
-        from google.antigravity import types as ag_types
+async def _drain_single_stream(stream: Any, on_item: Any) -> None:
+    """Drain one async or sync response stream, swallowing stream-originated errors only.
 
-        cancel_cls = ag_types.AntigravityCancelledError
-    except (ImportError, AttributeError):
-        return False
-    if not isinstance(exc, cancel_cls):
-        return False
-    if sys.version_info >= (3, 11):
-        current = asyncio.current_task()
-        if current is not None and current.cancelling():
-            return False
-    return True
+    Running async streams in a child task lets both Python 3.10 and 3.11+ distinguish a stream
+    replaying a stored `asyncio.CancelledError` (such as a timed-out SDK `ChatResponse`, where the
+    child task itself finishes) from a live cancellation or `wait_for` timeout targeting the caller
+    (where the child task is still pending or `current.cancelling() > 0`).
+    """
+    if hasattr(stream, "__aiter__"):
+        async def _consume() -> None:
+            async for item in stream:
+                on_item(item)
+
+        child = asyncio.create_task(_consume())
+        try:
+            await asyncio.shield(child)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            caller_cancelling = (
+                sys.version_info >= (3, 11) and current is not None and current.cancelling() > 0
+            )
+            if not child.done() or caller_cancelling:
+                child.cancel()
+                try:
+                    await asyncio.wait_for(child, timeout=0.5)
+                except (Exception, asyncio.CancelledError):
+                    pass
+                raise
+        except Exception:  # allow-silent-except: best-effort response stream drain
+            pass
+    elif hasattr(stream, "__iter__"):
+        try:
+            for item in stream:
+                on_item(item)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if sys.version_info >= (3, 11) and current is not None and current.cancelling() > 0:
+                raise
+        except Exception:  # allow-silent-except: best-effort sync response stream drain
+            pass
 
 
 async def drain_response_streams(
@@ -704,33 +729,11 @@ async def drain_response_streams(
 
     tc_stream = getattr(resp, "tool_calls", None)
     if tc_stream is not None:
-        try:
-            if hasattr(tc_stream, "__aiter__"):
-                async for tc in tc_stream:
-                    tool_calls_out.append(_serialize_tool_call(tc))
-            elif hasattr(tc_stream, "__iter__"):
-                for tc in tc_stream:
-                    tool_calls_out.append(_serialize_tool_call(tc))
-        except asyncio.CancelledError as exc:
-            if not _is_sdk_stream_cancel(exc):
-                raise
-        except Exception:  # allow-silent-except: best-effort tool-call stream drain
-            pass
+        await _drain_single_stream(tc_stream, lambda tc: tool_calls_out.append(_serialize_tool_call(tc)))
 
     th_stream = getattr(resp, "thoughts", None)
     if th_stream is not None:
-        try:
-            if hasattr(th_stream, "__aiter__"):
-                async for th in th_stream:
-                    thoughts_out.append(str(getattr(th, "text", th)))
-            elif hasattr(th_stream, "__iter__"):
-                for th in th_stream:
-                    thoughts_out.append(str(getattr(th, "text", th)))
-        except asyncio.CancelledError as exc:
-            if not _is_sdk_stream_cancel(exc):
-                raise
-        except Exception:  # allow-silent-except: best-effort thought stream drain
-            pass
+        await _drain_single_stream(th_stream, lambda th: thoughts_out.append(str(getattr(th, "text", th))))
 
 
 def _serialize_tool_call(tc: Any) -> dict[str, Any]:

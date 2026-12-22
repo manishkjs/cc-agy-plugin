@@ -635,8 +635,26 @@ def test_drain_response_streams_respects_wait_for_deadline_and_ignores_sdk_cance
         await drain_response_streams(resp, [], thoughts)
         return thoughts
 
+    async def run_replayed_plain_cancel_preserves_thoughts() -> tuple[list[dict[str, Any]], list[str]]:
+        async def replayed_tc() -> Any:
+            yield {"name": "edit_file", "args": {"path": "a.py"}}
+            raise asyncio.CancelledError("stored timeout cancel")
+
+        async def replayed_th() -> Any:
+            yield "plan the fix"
+            raise asyncio.CancelledError("stored timeout cancel")
+
+        tools: list[dict[str, Any]] = []
+        thoughts: list[str] = []
+        resp = types.SimpleNamespace(tool_calls=replayed_tc(), thoughts=replayed_th())
+        await drain_response_streams(resp, tools, thoughts)
+        return tools, thoughts
+
     assert asyncio.run(run_deadline()) == []
     assert asyncio.run(run_sdk_cancel()) == ["kept-thought"]
+    tools_out, thoughts_out = asyncio.run(run_replayed_plain_cancel_preserves_thoughts())
+    assert [t["name"] for t in tools_out] == ["edit_file"]
+    assert thoughts_out == ["plan the fix"]
 
 
 def test_run_sdk_worker_prewalk_handles_first_edit_and_propagates_external_cancel_during_drain(
