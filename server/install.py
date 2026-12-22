@@ -684,6 +684,7 @@ def install_codex(
         try:
             help_probe = subprocess.run(
                 [codex_bin, "--help"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -696,6 +697,7 @@ def install_codex(
         if is_openai_codex:
             probe = subprocess.run(
                 [codex_bin, "mcp", "get", name, "--json"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -890,7 +892,17 @@ def install_claude(
             cmd[:4] == ["claude", "plugin", "marketplace", "update"]
             or cmd[:3] == ["claude", "plugin", "update"]
         )
-        proc = subprocess.run([claude_bin, *cmd[1:]], capture_output=True, text=True, check=False, timeout=120)
+        # stdin=DEVNULL: quickstart runs this wizard with stdin reattached to /dev/tty. The Bun-based
+        # `claude` binary registers stdin with kqueue, which macOS rejects for /dev/tty
+        # ("EINVAL: invalid argument, kqueue"). These commands never need interactive input.
+        proc = subprocess.run(
+            [claude_bin, *cmd[1:]],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
         combined = (proc.stdout + proc.stderr).strip()
         # Graceful fallback if an older Claude CLI does not accept `--config` on `plugin install`.
         lower_out = combined.lower()
@@ -907,7 +919,12 @@ def install_claude(
         if is_install_cmd and proc.returncode != 0 and "--config" in cmd and unknown_config_flag:
             plain_install = ["plugin", "install", f"{PLUGIN_NAME}@{MARKETPLACE_NAME}"]
             proc = subprocess.run(
-                [claude_bin, *plain_install], capture_output=True, text=True, check=False, timeout=120
+                [claude_bin, *plain_install],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
             )
             outputs.append(
                 {
