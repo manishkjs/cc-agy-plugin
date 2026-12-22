@@ -28,7 +28,7 @@ class TotalTest(unittest.TestCase):
         self.assertEqual(total([120, 80], discount=10), 180)
 EOF
 
-git add prices.py test_prices.py && git commit -m "Demo with one failing test" && python3 -m unittest
+git add prices.py test_prices.py && git -c user.name=Demo -c user.email=demo@example.invalid commit -m "Demo with one failing test" && python3 -m unittest
 }
 ```
 

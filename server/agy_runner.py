@@ -3080,7 +3080,14 @@ def _is_own_prewalk_cancel(exc: BaseException, prewalk_state: Mapping[str, Any])
         cancel_cls = ag_types.AntigravityCancelledError
     except (ImportError, AttributeError):
         return False
-    if not isinstance(exc, cancel_cls):
+    # On Python 3.10, `asyncio.wait_for` wraps an inner task's CancelledError subclass in a
+    # plain `asyncio.CancelledError` and preserves the original SDK exception as `__context__`.
+    is_sdk_cancel = isinstance(exc, cancel_cls) or (
+        sys.version_info < (3, 11)
+        and type(exc) is asyncio.CancelledError
+        and isinstance(exc.__context__, cancel_cls)
+    )
+    if not is_sdk_cancel:
         return False
     if sys.version_info >= (3, 11):
         current = asyncio.current_task()

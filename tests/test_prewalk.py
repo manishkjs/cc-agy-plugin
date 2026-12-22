@@ -534,6 +534,72 @@ def test_own_prewalk_cancel_is_tolerated_but_timeouts_and_real_cancels_are_not()
     assert asyncio.run(cancelled_task()) is False
 
 
+def test_prewalk_cancel_through_wait_for_survives_python_310_wrapping() -> None:
+    import asyncio
+
+    from google.antigravity import types as ag_types
+
+    from server.agy_runner import _is_own_prewalk_cancel
+
+    edited = {"first_edit_path": "src/app.py"}
+
+    async def run_sdk_cancel_via_wait_for() -> bool:
+        async def resolve_turn() -> None:
+            raise ag_types.AntigravityCancelledError("cancelled by prewalk hook")
+
+        try:
+            await asyncio.wait_for(resolve_turn(), timeout=5.0)
+        except (Exception, asyncio.CancelledError) as exc:
+            return _is_own_prewalk_cancel(exc, edited)
+        raise AssertionError("expected cancellation")
+
+    async def run_external_cancel_via_wait_for() -> bool:
+        started = asyncio.Event()
+
+        async def worker() -> bool:
+            async def slow_turn() -> None:
+                started.set()
+                await asyncio.sleep(10.0)
+
+            try:
+                await asyncio.wait_for(slow_turn(), timeout=5.0)
+            except (Exception, asyncio.CancelledError) as exc:
+                return _is_own_prewalk_cancel(exc, edited)
+            raise AssertionError("expected external cancel")
+
+        task = asyncio.create_task(worker())
+        await started.wait()
+        task.cancel()
+        return await task
+
+    async def run_timeout_via_wait_for() -> bool:
+        async def slow_turn() -> None:
+            await asyncio.sleep(10.0)
+
+        try:
+            await asyncio.wait_for(slow_turn(), timeout=0.01)
+        except (Exception, asyncio.CancelledError) as exc:
+            return _is_own_prewalk_cancel(exc, edited)
+        raise AssertionError("expected timeout")
+
+    async def run_non_cancel_with_sdk_cancel_context() -> tuple[bool, bool]:
+        non_cancel_results: list[bool] = []
+        for outer_exc in (RuntimeError("boom"), asyncio.TimeoutError("slow")):
+            try:
+                try:
+                    raise ag_types.AntigravityCancelledError("prior")
+                except ag_types.AntigravityCancelledError:
+                    raise outer_exc
+            except (Exception, asyncio.CancelledError) as exc:
+                non_cancel_results.append(_is_own_prewalk_cancel(exc, edited))
+        return non_cancel_results[0], non_cancel_results[1]
+
+    assert asyncio.run(run_sdk_cancel_via_wait_for()) is True
+    assert asyncio.run(run_external_cancel_via_wait_for()) is False
+    assert asyncio.run(run_timeout_via_wait_for()) is False
+    assert asyncio.run(run_non_cancel_with_sdk_cancel_context()) == (False, False)
+
+
 def test_executor_phase_drops_the_guide_calls_from_the_shared_sqlite_trajectory() -> None:
     from server.agy_runner import drop_sqlite_baseline
 

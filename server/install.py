@@ -675,7 +675,11 @@ def install_codex(
     if CODEX_SKILL_SOURCE.is_file():
         skill_dst.parent.mkdir(parents=True, exist_ok=True)
         skill_text = CODEX_SKILL_SOURCE.read_text(encoding="utf-8")
-        if not skill_dst.is_file() or skill_dst.read_text(encoding="utf-8") != skill_text:
+        existing_skill = skill_dst.read_text(encoding="utf-8") if skill_dst.is_file() else None
+        if existing_skill != skill_text:
+            if existing_skill is not None:
+                skill_backup = _write_unique_backup(skill_dst, existing_skill, 0o600)
+                result["skill_backup_path"] = str(skill_backup)
             skill_dst.write_text(skill_text, encoding="utf-8")
     result["status"] = "installed" if existing != updated else "unchanged"
     codex_bin = shutil.which("codex")
@@ -1162,7 +1166,11 @@ def install_agy(
     skill_text = CODEX_SKILL_SOURCE.read_text(encoding="utf-8") if CODEX_SKILL_SOURCE.is_file() else ""
     if skill_text:
         skill_dst.parent.mkdir(parents=True, exist_ok=True)
-        if not skill_dst.is_file() or skill_dst.read_text(encoding="utf-8") != skill_text:
+        existing_skill = skill_dst.read_text(encoding="utf-8") if skill_dst.is_file() else None
+        if existing_skill != skill_text:
+            if existing_skill is not None:
+                skill_backup = _write_unique_backup(skill_dst, existing_skill, 0o600)
+                result["skill_backup_path"] = str(skill_backup)
             skill_dst.write_text(skill_text, encoding="utf-8")
 
     plugin_dir.mkdir(parents=True, exist_ok=True)
@@ -1648,7 +1656,11 @@ def install_cursor(
     skill_text = CODEX_SKILL_SOURCE.read_text(encoding="utf-8") if CODEX_SKILL_SOURCE.is_file() else ""
     if skill_text:
         skill_dst.parent.mkdir(parents=True, exist_ok=True)
-        if not skill_dst.is_file() or skill_dst.read_text(encoding="utf-8") != skill_text:
+        existing_skill = skill_dst.read_text(encoding="utf-8") if skill_dst.is_file() else None
+        if existing_skill != skill_text:
+            if existing_skill is not None:
+                skill_backup = _write_unique_backup(skill_dst, existing_skill, 0o600)
+                result["skill_backup_path"] = str(skill_backup)
             skill_dst.write_text(skill_text, encoding="utf-8")
             skill_changed = True
 

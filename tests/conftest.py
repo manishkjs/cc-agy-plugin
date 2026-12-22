@@ -10,10 +10,18 @@ import sys
 import pytest
 
 
+def _has_module(name: str) -> bool:
+    """Return True when `name` is importable, handling missing parent packages safely."""
+    try:
+        return importlib.util.find_spec(name) is not None
+    except ModuleNotFoundError:
+        return False
+
+
 @pytest.fixture(scope="session")
 def _bare_python_agy_sdk_stub(tmp_path_factory: pytest.TempPathFactory) -> Path | None:
     """Provide a lightweight `google.antigravity` namespace stub when running pytest on a bare interpreter."""
-    if importlib.util.find_spec("google.antigravity") is not None:
+    if _has_module("google.antigravity"):
         return None
     stub_root = tmp_path_factory.mktemp("agy_sdk_stub")
     pkg = stub_root / "google" / "antigravity"
@@ -56,7 +64,7 @@ def _bare_python_agy_sdk_stub(tmp_path_factory: pytest.TempPathFactory) -> Path 
         "    return _Hook(fn)\n",
         encoding="utf-8",
     )
-    if importlib.util.find_spec("google.genai") is None:
+    if not _has_module("google.genai"):
         genai_pkg = stub_root / "google" / "genai"
         genai_pkg.mkdir(parents=True, exist_ok=True)
         (genai_pkg / "__init__.py").write_text("", encoding="utf-8")

@@ -202,7 +202,9 @@ claude plugin marketplace remove cc-agy
 sh scripts/py.sh server/install.py --host codex --uninstall-hooks   # or --host agy
 ```
 
-**Cursor and OpenCode:** delete the entries and files listed for that host under [What `--host` sets up](#what---host-sets-up). The installer saves a `.bak-*` copy next to any pre-existing config or asset file it replaced; restore those backups if you had your own files there before installing.
+**Cursor and OpenCode:** delete the entries and files listed for that host under [What `--host` sets up](#what---host-sets-up).
+
+**Backup files (Codex, Antigravity, Cursor, and OpenCode):** when the installer modifies a pre-existing host config, hook, rule, or skill file (or an OpenCode command or agent file), it writes a `.bak-*` backup next to it (for example `~/.codex/config.toml.bak-*`). Restore those backups if you had your own files there before installing, or delete them after removing the plugin.
 
 **Downloaded files, for every host:**
 

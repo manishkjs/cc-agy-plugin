@@ -110,3 +110,40 @@ def test_metadata_request_sends_flavor_header_and_rejects_redirects() -> None:
         server.server_close()
 
     assert flavors == ["Google", "Google"]
+
+
+def test_host_installers_back_up_existing_custom_skill_before_replacing(tmp_path: Path) -> None:
+    from server import install
+
+    cases = [
+        ("cursor", lambda d: install.install_cursor(cursor_config_dir=d, auth_mode="api_key"), "skills/cc-agy-plugin/SKILL.md"),
+        (
+            "codex",
+            lambda d: install.install_codex(
+                name="agy",
+                profile="balanced",
+                auth_mode="api_key",
+                project=None,
+                location=None,
+                dry_run=False,
+                codex_home=d,
+            ),
+            "skills/cc-agy-plugin/SKILL.md",
+        ),
+        ("agy", lambda d: install.install_agy(agy_config_dir=d, auth_mode="api_key"), "skills/cc-agy-plugin/SKILL.md"),
+    ]
+    for host, runner, rel_skill in cases:
+        cfg_dir = tmp_path / host
+        skill_path = cfg_dir / rel_skill
+        skill_path.parent.mkdir(parents=True, exist_ok=True)
+        skill_path.write_text("my custom skill\n", encoding="utf-8")
+
+        report = runner(cfg_dir)
+        backup = report.get("skill_backup_path")
+        assert backup, host
+        assert Path(backup).read_text(encoding="utf-8") == "my custom skill\n"
+        assert skill_path.read_text(encoding="utf-8") != "my custom skill\n"
+
+        fresh_dir = tmp_path / f"{host}_fresh"
+        fresh_report = runner(fresh_dir)
+        assert "skill_backup_path" not in fresh_report, host
