@@ -51,7 +51,7 @@
     },
     "cost_profile": {
       "title": "Cost and Quality Profile",
-      "description": "Routing preset: 'economy' (gemini-4-hydrogen only, no automatic model escalation), 'balanced' (default: gemini-4-hydrogen with automatic retry escalation to gemini-4-carbon), or 'quality' (gemini-4-carbon by default).",
+      "description": "Routing preset: 'economy' (gemini-4-hydrogen only, no automatic model escalation), 'balanced' (default: gemini-4-hydrogen with automatic retry escalation to gemini-4-neon), or 'quality' (gemini-4-carbon by default).",
       "type": "string",
       "default": "balanced",
       "sensitive": false

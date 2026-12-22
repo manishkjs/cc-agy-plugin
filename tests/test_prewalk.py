@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import textwrap
 from typing import Any
 
@@ -506,6 +507,14 @@ def test_own_prewalk_cancel_is_tolerated_but_timeouts_and_real_cancels_are_not()
     assert asyncio.run(check(edited, ag_types.AntigravityCancelledError())) is True
     assert asyncio.run(check({"first_edit_path": None}, ag_types.AntigravityCancelledError())) is False
     assert asyncio.run(check(edited, TimeoutError("slow"))) is False
+    assert asyncio.run(check(edited, asyncio.TimeoutError("slow"))) is False
+    assert asyncio.run(check(edited, asyncio.CancelledError())) is False
+    assert asyncio.run(check(edited, ag_types.AntigravityConnectionError("interrupted"))) is False
+    assert asyncio.run(check(edited, ag_types.AntigravityExecutionError("failed"))) is False
+    assert asyncio.run(check(edited, RuntimeError("unexpected"))) is False
+
+    if sys.version_info < (3, 11):
+        return
 
     async def cancelled_task() -> bool:
         task = asyncio.current_task()
@@ -523,6 +532,302 @@ def test_own_prewalk_cancel_is_tolerated_but_timeouts_and_real_cancels_are_not()
             task.uncancel()
 
     assert asyncio.run(cancelled_task()) is False
+
+
+def test_prewalk_cancel_through_wait_for_survives_python_310_wrapping() -> None:
+    import asyncio
+
+    from google.antigravity import types as ag_types
+
+    from server.agy_runner import _is_own_prewalk_cancel
+
+    edited = {"first_edit_path": "src/app.py"}
+
+    async def run_sdk_cancel_via_wait_for() -> bool:
+        async def resolve_turn() -> None:
+            raise ag_types.AntigravityCancelledError("cancelled by prewalk hook")
+
+        try:
+            await asyncio.wait_for(resolve_turn(), timeout=5.0)
+        except (Exception, asyncio.CancelledError) as exc:
+            return _is_own_prewalk_cancel(exc, edited)
+        raise AssertionError("expected cancellation")
+
+    async def run_external_cancel_via_wait_for() -> bool:
+        started = asyncio.Event()
+
+        async def worker() -> bool:
+            async def slow_turn() -> None:
+                started.set()
+                await asyncio.sleep(10.0)
+
+            try:
+                await asyncio.wait_for(slow_turn(), timeout=5.0)
+            except (Exception, asyncio.CancelledError) as exc:
+                return _is_own_prewalk_cancel(exc, edited)
+            raise AssertionError("expected external cancel")
+
+        task = asyncio.create_task(worker())
+        await started.wait()
+        task.cancel()
+        return await task
+
+    async def run_timeout_via_wait_for() -> bool:
+        async def slow_turn() -> None:
+            await asyncio.sleep(10.0)
+
+        try:
+            await asyncio.wait_for(slow_turn(), timeout=0.01)
+        except (Exception, asyncio.CancelledError) as exc:
+            return _is_own_prewalk_cancel(exc, edited)
+        raise AssertionError("expected timeout")
+
+    async def run_non_cancel_with_sdk_cancel_context() -> tuple[bool, bool]:
+        non_cancel_results: list[bool] = []
+        for outer_exc in (RuntimeError("boom"), asyncio.TimeoutError("slow")):
+            try:
+                try:
+                    raise ag_types.AntigravityCancelledError("prior")
+                except ag_types.AntigravityCancelledError:
+                    raise outer_exc
+            except (Exception, asyncio.CancelledError) as exc:
+                non_cancel_results.append(_is_own_prewalk_cancel(exc, edited))
+        return non_cancel_results[0], non_cancel_results[1]
+
+    assert asyncio.run(run_sdk_cancel_via_wait_for()) is True
+    assert asyncio.run(run_external_cancel_via_wait_for()) is False
+    assert asyncio.run(run_timeout_via_wait_for()) is False
+    assert asyncio.run(run_non_cancel_with_sdk_cancel_context()) == (False, False)
+
+
+def test_drain_response_streams_respects_wait_for_deadline_and_ignores_sdk_cancel() -> None:
+    import asyncio
+    import types
+
+    from google.antigravity import types as ag_types
+
+    from server.agy_runner import drain_response_streams
+
+    async def slow_stream(delay: float, item: Any) -> Any:
+        await asyncio.sleep(delay)
+        yield item
+
+    async def cancelled_stream() -> Any:
+        raise ag_types.AntigravityCancelledError("prewalk cancel")
+        yield {}
+
+    async def run_deadline() -> list[str]:
+        thoughts: list[str] = []
+        resp = types.SimpleNamespace(
+            tool_calls=slow_stream(1.0, {"name": "read_file"}),
+            thoughts=slow_stream(0.05, "should-not-run"),
+        )
+        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+            await asyncio.wait_for(drain_response_streams(resp, [], thoughts), timeout=0.01)
+        return thoughts
+
+    async def run_sdk_cancel() -> list[str]:
+        thoughts: list[str] = []
+        resp = types.SimpleNamespace(
+            tool_calls=cancelled_stream(),
+            thoughts=["kept-thought"],
+        )
+        await drain_response_streams(resp, [], thoughts)
+        return thoughts
+
+    async def run_replayed_plain_cancel_preserves_thoughts() -> tuple[list[dict[str, Any]], list[str]]:
+        async def replayed_tc() -> Any:
+            yield {"name": "edit_file", "args": {"path": "a.py"}}
+            raise asyncio.CancelledError("stored timeout cancel")
+
+        async def replayed_th() -> Any:
+            yield "plan the fix"
+            raise asyncio.CancelledError("stored timeout cancel")
+
+        tools: list[dict[str, Any]] = []
+        thoughts: list[str] = []
+        resp = types.SimpleNamespace(tool_calls=replayed_tc(), thoughts=replayed_th())
+        await drain_response_streams(resp, tools, thoughts)
+        return tools, thoughts
+
+    async def run_user_cancel_salvage_preserves_thoughts(sync: bool) -> tuple[list[dict[str, Any]], list[str]]:
+        """Inside an already-cancelled task (cancelling()==1 on 3.12+), salvage drain keeps thoughts."""
+        started = asyncio.Event()
+
+        def make_tc() -> Any:
+            if sync:
+                def _sync_gen() -> Any:
+                    yield {"name": "edit_file", "args": {"path": "a.py"}}
+                    raise asyncio.CancelledError("stored cancel")
+                return _sync_gen()
+
+            async def _async_gen() -> Any:
+                yield {"name": "edit_file", "args": {"path": "a.py"}}
+                raise asyncio.CancelledError("stored cancel")
+            return _async_gen()
+
+        def make_th() -> Any:
+            if sync:
+                def _sync_gen() -> Any:
+                    yield "saved reasoning"
+                    raise asyncio.CancelledError("stored cancel")
+                return _sync_gen()
+
+            async def _async_gen() -> Any:
+                yield "saved reasoning"
+                raise asyncio.CancelledError("stored cancel")
+            return _async_gen()
+
+        async def worker() -> tuple[list[dict[str, Any]], list[str]]:
+            tools: list[dict[str, Any]] = []
+            thoughts: list[str] = []
+            try:
+                started.set()
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                resp = types.SimpleNamespace(tool_calls=make_tc(), thoughts=make_th())
+                await asyncio.wait_for(drain_response_streams(resp, tools, thoughts), timeout=2.0)
+            return tools, thoughts
+
+        task = asyncio.create_task(worker())
+        await started.wait()
+        task.cancel()
+        return await task
+
+    async def run_boundary_cancel_does_not_start_second_stream() -> list[str]:
+        async def fast_tools() -> Any:
+            yield {"name": "edit_file"}
+
+        async def slow_thoughts() -> Any:
+            await asyncio.sleep(0.05)
+            yield "late"
+
+        thoughts: list[str] = []
+        resp = types.SimpleNamespace(tool_calls=fast_tools(), thoughts=slow_thoughts())
+        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+            await asyncio.wait_for(drain_response_streams(resp, [], thoughts), timeout=0.000001)
+        return thoughts
+
+    async def run_stubborn_stream_respects_hard_cleanup_ceiling() -> list[dict[str, Any]]:
+        async def stubborn() -> Any:
+            for _ in range(2):
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    pass
+            await asyncio.sleep(0.15)
+            yield {"name": "late"}
+
+        tools: list[dict[str, Any]] = []
+        resp = types.SimpleNamespace(tool_calls=stubborn(), thoughts=None)
+        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+            await asyncio.wait_for(drain_response_streams(resp, tools, []), timeout=0.01)
+        await asyncio.sleep(0.2)
+        return tools
+
+    assert asyncio.run(run_deadline()) == []
+    assert asyncio.run(run_sdk_cancel()) == ["kept-thought"]
+    tools_out, thoughts_out = asyncio.run(run_replayed_plain_cancel_preserves_thoughts())
+    assert [t["name"] for t in tools_out] == ["edit_file"]
+    assert thoughts_out == ["plan the fix"]
+    for is_sync in (False, True):
+        u_tools, u_thoughts = asyncio.run(run_user_cancel_salvage_preserves_thoughts(sync=is_sync))
+        assert [t["name"] for t in u_tools] == ["edit_file"]
+        assert u_thoughts == ["saved reasoning"]
+    assert asyncio.run(run_boundary_cancel_does_not_start_second_stream()) == []
+    assert asyncio.run(run_stubborn_stream_respects_hard_cleanup_ceiling()) == []
+
+
+def test_run_sdk_worker_prewalk_handles_first_edit_and_propagates_external_cancel_during_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    import google.antigravity as ag
+    from google.antigravity import types as ag_types
+
+    from server import agy_runner
+
+    if not hasattr(ag, "Agent"):
+        pytest.skip("requires full google-antigravity SDK runtime")
+
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    (ws / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    cancel_during_drain = {"enabled": False}
+
+    class _FakeResp:
+        def __init__(self, hooks: list[Any], parent: asyncio.Task[Any] | None) -> None:
+            self._hooks = hooks
+            self.parent = parent
+            self.steps: list[Any] = []
+            self.tool_calls = self._iter_tool_calls() if cancel_during_drain["enabled"] else []
+
+        async def _iter_tool_calls(self) -> Any:
+            assert self.parent is not None
+            assert self.parent.cancel() is True
+            await asyncio.sleep(0.05)
+            yield {"name": "edit_file"}
+
+        async def resolve(self) -> None:
+            pre_hook, post_hook = self._hooks[0], self._hooks[1]
+            await pre_hook.run(
+                context=None,
+                data=ag_types.ToolCall(name="edit_file", id="c1", args={"TargetFile": str(ws / "a.py")}),
+            )
+            await post_hook.run(
+                context=None,
+                data=ag_types.ToolResult(name="edit_file", id="c1", error=None),
+            )
+            await asyncio.sleep(0)
+            raise ag_types.AntigravityCancelledError("The request was cancelled by the client.")
+
+        async def text(self) -> str:
+            return ""
+
+    class _FakeConv:
+        async def cancel(self) -> None:
+            return None
+
+    class _FakeAgent:
+        def __init__(self, cfg: Any) -> None:
+            self._cfg = cfg
+            self.conversation = _FakeConv()
+            self._parent = asyncio.current_task()
+
+        async def __aenter__(self) -> _FakeAgent:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def chat(self, prompt: str) -> _FakeResp:
+            del prompt
+            return _FakeResp(self._cfg.hooks, self._parent)
+
+    monkeypatch.setattr(ag, "Agent", _FakeAgent)
+    monkeypatch.setattr(agy_runner, "_force_terminate_agent_process", lambda *a, **kw: None)
+
+    req = {
+        "workspace_dir": str(ws),
+        "prompts": ["edit a.py"],
+        "model": "gemini-4-carbon",
+        "api_key": "test-key",
+        "auth_mode": "api_key",
+        "timeout_seconds": 5.0,
+        "_prewalk_stop_on_first_edit": True,
+    }
+
+    # 1. Normal SDK prewalk first-edit handoff succeeds (including through Python 3.10 wait_for).
+    out = asyncio.run(agy_runner._run_sdk_worker(req))
+    assert out["stop_reason"] == "PREWALK_FIRST_EDIT"
+    assert out.get("prewalk_first_edit_path") == "a.py"
+
+    # 2. External task cancellation while the REAL drain_response_streams awaits is NOT swallowed.
+    cancel_during_drain["enabled"] = True
+    with pytest.raises(TimeoutError, match="timed out or was cancelled"):
+        asyncio.run(agy_runner._run_sdk_worker(req))
 
 
 def test_executor_phase_drops_the_guide_calls_from_the_shared_sqlite_trajectory() -> None:

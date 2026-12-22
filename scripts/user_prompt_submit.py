@@ -19,6 +19,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
+from server.media_types import PROMPT_MEDIA_PATH_RE
 from server.receipts import ReceiptStore, resolve_workspace_root
 
 
@@ -76,17 +77,21 @@ def evaluate_user_prompt_submit(
     ).strip()
     if not raw_prompt:
         return {}
+    # Most prompts name no media file. Return before the git lookup and the `genai_ask` import,
+    # because this hook runs on every prompt.
+    if not PROMPT_MEDIA_PATH_RE.search(raw_prompt):
+        return {}
     cwd = payload.get("cwd") or source_env.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     ws_root = resolve_workspace_root(cwd)
     try:
-        from server.genai_ask import _PROMPT_MEDIA_PATH_RE, extract_workspace_media_paths
+        from server.genai_ask import extract_workspace_media_paths
 
         existing_media = extract_workspace_media_paths(ws_root, raw_prompt)
         mentioned_media = list(
             dict.fromkeys(
                 [
                     *existing_media,
-                    *(m.group(1) for m in _PROMPT_MEDIA_PATH_RE.finditer(raw_prompt)),
+                    *(m.group(1) for m in PROMPT_MEDIA_PATH_RE.finditer(raw_prompt)),
                 ]
             )
         )

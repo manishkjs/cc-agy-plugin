@@ -11,94 +11,55 @@
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.10%2B-3776ab" alt="Python 3.10+"></a>
 </p>
 
-**Your coding agent plans and reviews. Gemini workers do the typing.** cc-agy-plugin works inside Claude Code, Cursor, OpenCode, Codex, and Antigravity. When files need to be written, refactored, or debugged, your agent hands a short brief to a Gemini worker that runs in a separate git copy of your repo. The plugin runs your tests on the result, merges only what passes, and writes a signed receipt with the cost in cents.
+**Your coding agent plans and reviews. Gemini workers do the typing.** cc-agy-plugin adds Gemini workers to Claude Code, Cursor, OpenCode, Codex, and Antigravity. Your agent hands over a short brief, a worker edits a separate copy of your repo, and the plugin runs your tests before anything is applied.
 
-You keep typing prompts and reviewing diffs the way you do today. See [benchmarks](#benchmarks) for the 26-task evaluation suite status on the current Gemini 4 lineup.
+- **Your files stay safe.** Workers edit a disposable copy, and any applied job can be undone on its own.
+- **You see the cost.** Every job writes a signed receipt with token counts and cents. You can set a daily cap.
+- **It uses the access you have.** Connect a Gemini Enterprise seat, an AI Studio key, a Vertex AI project, or a LiteLLM or Bifrost gateway.
 
-<table>
-<tr><td><b>Lower cost per task</b></td><td>Everyday reads, edits, and test retries run on <code>gemini-4-hydrogen</code>. A stronger Gemini model steps in only when a check fails or a retry is needed.</td></tr>
-<tr><td><b>A working tree that stays clean</b></td><td>Workers edit a disposable git copy. Nothing reaches your repo until the checks pass and the diff is applied.</td></tr>
-<tr><td><b>Checks on every job</b></td><td>The plugin runs your tests when it finds them. With no tests, it falls back to syntax and compile checks for Python, TypeScript/JS, Go, Rust, Bash, and JSON.</td></tr>
-<tr><td><b>Receipts you can audit</b></td><td>Every run writes an HMAC-SHA256 signed receipt with token counts and cost in cents. Set a daily spend cap with <code>--max-daily-cents</code>.</td></tr>
-<tr><td><b>One-call undo</b></td><td>Each applied job keeps backups of the files it touched, so you can revert that job alone.</td></tr>
-<tr><td><b>Four ways to connect</b></td><td>A Gemini Enterprise seat, a Google AI Studio API key, a Vertex AI project, or an AI gateway such as LiteLLM or Bifrost.</td></tr>
-<tr><td><b>A free preflight</b></td><td><code>doctor</code> checks credentials, SDKs, git state, and your test runner offline, at 0 tokens.</td></tr>
-</table>
+**New here?** [Install](#install), then follow [Your first task](guides/first-task.md) on a throwaway project.
 
 ---
 
 ## Install
 
-You need `git` and Python 3.10 or newer. On a Mac, Homebrew's Python works (`brew install python@3.13`); the system `python3` is too old.
+You need:
 
-### One command
+- `git`
+- Python 3.10 or newer. On a Mac the system `python3` may be too old; `brew install python@3.13` fixes that.
+- One of the five tools above, already installed
+- One way to reach Gemini:
 
-Paste this into a terminal (or into Claude Code):
+| You have | Pick | You pay |
+|:--|:--|:--|
+| A work account with a Gemini Enterprise license | `gemini-enterprise` | Nothing extra; it uses your seat |
+| A personal account | `api-key` ([get a key](https://aistudio.google.com/apikey)) | Per token, on AI Studio |
+| A Google Cloud project | `vertex` | Per token, on Google Cloud |
+| A LiteLLM or Bifrost gateway | `gateway` | Whatever your gateway bills |
+
+Run this in a terminal, or paste it into Claude Code:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/manishkjs/cc-agy-plugin/main/scripts/quickstart.sh | bash
 ```
 
-It asks which tool you use and how you connect, signs you in to Gemini Enterprise if you picked a seat, and runs a free `doctor` check. To skip the questions, pass the answers yourself:
+It asks which tool you use and how you connect, signs you in if you picked Gemini Enterprise, and finishes with a free `doctor` check. Then:
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/manishkjs/cc-agy-plugin/main/scripts/quickstart.sh | bash -s -- --host claude --auth gemini-enterprise
-```
+1. Restart your tool. In Claude Code, `/reload-plugins` also works.
+2. Open a project folder and run `/cc-agy-plugin:doctor`, or ask "Run doctor to verify my Gemini setup."
+3. Try [your first task](guides/first-task.md).
 
-`--host` takes `claude`, `cursor`, `opencode`, `codex`, `agy`, or `all`. `--auth` takes `gemini-enterprise`, `api-key`, `vertex`, or `gateway`.
-
-When it finishes, quit and reopen your tool (in Claude Code, `/reload-plugins` also works for the session you installed from).
-
-### Step by step
-
-The same install, one step at a time, if you want to see each part.
-
-1. **Get the code.**
-   ```bash
-   git clone https://github.com/manishkjs/cc-agy-plugin ~/.local/share/cc-agy-plugin/repo
-   cd ~/.local/share/cc-agy-plugin/repo
-   ```
-2. **Preview what the installer will change** (writes nothing):
-   ```bash
-   sh scripts/py.sh server/install.py --host claude --auth gemini-enterprise --dry-run
-   ```
-   `scripts/py.sh` picks a Python 3.10+ for you. Swap `claude` for your tool.
-3. **Install.**
-   ```bash
-   sh scripts/py.sh server/install.py --host claude --auth gemini-enterprise
-   ```
-   For an AI Studio key, run `export GEMINI_API_KEY="your-key"` first and use `--auth api-key`. For Vertex AI, run `gcloud auth application-default login` and `export GOOGLE_CLOUD_PROJECT="your-project"`, then use `--auth vertex`.
-4. **Sign in** (Gemini Enterprise only):
-   ```bash
-   bash scripts/agy_signin.sh
-   ```
-   On a desktop your browser opens for Google sign-in. Over SSH you get a link: open it, sign in with your work account, click **Copy to Clipboard**, and paste the code back. Add `--force` to sign in again, or `--project <ID>` to pick the seat project.
-5. **Check the setup** (free, no model calls):
-   ```bash
-   sh scripts/py.sh server/install.py --doctor --human --auth gemini-enterprise
-   ```
-6. **Restart your tool and confirm it loaded.** Quit and reopen it from a project folder, then:
-
-   | Tool | Check |
-   |:--|:--|
-   | Claude Code | `/mcp` lists `vertex` as connected, then run `/cc-agy-plugin:doctor` |
-   | OpenCode | `opencode mcp list` shows `agy`, then type `/doctor` |
-   | Cursor | **Cursor Settings → Tools & MCP** shows `agy` |
-   | Codex | Ask: "Run doctor to verify my Gemini setup." |
-   | Antigravity | `agy mcp list` shows `agy` |
-
-Version pinning, gateways (LiteLLM, Bifrost), and sign-in fixes are in the [setup guide](guides/setup.md).
+To read the script first, skip the questions, install from a clone, or pin a version, see the [setup guide](guides/setup.md). To remove the plugin, see [Uninstall](guides/setup.md#4-uninstall).
 
 ---
 
-## Getting started
+## Use it
 
-Open your project and work normally. All five hosts load the plugin's routing skill, so you do not need to learn tool names. These prompts work as written:
+Work the way you do today. These prompts work as written:
 
 ```text
-Run doctor to verify my Gemini setup.
-Delegate adding input validation to api/orders.py with unit tests, review the diff, and apply it.
 Ask Gemini to review my current git diff for edge cases and race conditions.
+Delegate adding input validation to api/orders.py with unit tests, review the diff, and apply it.
 Revert worker job <job_id>.
 ```
 
@@ -106,28 +67,29 @@ Claude Code and OpenCode also get slash commands:
 
 | Claude Code | OpenCode | What it does |
 |:--|:--|:--|
-| `/cc-agy-plugin:setup` | n/a | Pick your connection and model preset, then sign in |
-| `/cc-agy-plugin:login` | `/login` | Sign in to Gemini Enterprise, or repair a saved sign-in |
-| `/cc-agy-plugin:doctor` | `/doctor` | Readiness check at 0 tokens |
 | `/cc-agy-plugin:agy <task>` | `/agy <task>` | Ask Gemini a question or hand it a code edit |
-| `/cc-agy-plugin:delegate <task>` | `/delegate <task>` | Run a worker, check the result, apply clean diffs |
-| `/cc-agy-plugin:jobs` | `/jobs` | Running and recent jobs with token counts and cost |
-| `/cc-agy-plugin:cost` | `/cost` | Gemini spend for this workspace, in cents (add `--true-total` to include lead transcripts) |
+| `/cc-agy-plugin:delegate <task>` | `/delegate <task>` | Run a worker, check the result, apply it if it passes |
+| `/cc-agy-plugin:jobs` | `/jobs` | List running and recent jobs |
+| `/cc-agy-plugin:cost` | `/cost` | Show Gemini spend for this workspace |
+| `/cc-agy-plugin:doctor` | `/doctor` | Check the setup, with no model calls |
+| `/cc-agy-plugin:login` | `/login` | Sign in to Gemini Enterprise, or repair a sign-in |
+| `/cc-agy-plugin:setup` | n/a | Change how you connect or which preset you use |
 
-### Common workflows
+The [usage guide](guides/usage.md) has more workflows, including images and PDFs, large multi-file changes, and projects without tests.
 
-| Goal | What to type | What happens |
-|:--|:--|:--|
-| **Quick question or second opinion** | `/cc-agy-plugin:agy Review my git diff for edge cases.` | Runs one `ask_gemini` turn with no repo copy and no file edits. |
-| **Follow-up on the same files** | `/cc-agy-plugin:agy Using server/jobs.py, what happens on timeout?` then ask again with the same file | On Gemini Enterprise (`agy`), reuses the open conversation (15-minute TTL) and sends only the new question. |
-| **Inspect an image, PDF, or clip** | `Ask Gemini to inspect docs/mock.png and list layout bugs.` | Sends the file via `ask_gemini` `media` (on `agy` `1.3.4+`, uses the media agent with file reading enabled). |
-| **Build a feature or fix a bug** | `/cc-agy-plugin:delegate Add input validation to api/orders.py and run pytest.` | Runs `gemini-4-hydrogen` in a disposable git copy, runs tests, steps up to `gemini-4-neon` on failure under `balanced`, and applies passing diffs. |
-| **Review diffs before applying** | Install with `--no-auto-apply`, or ask to "show the diff before applying" | Holds edits in the isolated copy until you inspect `get_diff` and approve `delegate_apply`. |
-| **Edit 6+ files from one plan** | `Plan the webhook handlers across these 8 files and run delegate_file_batch.` | Checks the plan locally, writes files in parallel with per-file verification, and returns one combined diff. |
-| **Focused one-shot helpers** | Ask for `write_tests_from_cases`, `draft_document`, or `replicate_edit` | Creates one test file, one fact-checked doc, or repeats one hand-made edit across files, then runs checks. |
-| **Check spend or undo a job** | `/cc-agy-plugin:cost --true-total` or `Revert worker job <job_id>.` | Compares dispatched Gemini spend against your lead session, or restores pre-apply backups with `delegate_revert`. |
+### Common problems
 
-More prompts, and what happens in a project with no tests, are in the [usage guide](guides/usage.md).
+Run `/cc-agy-plugin:doctor` first. It prints the fix for most of these.
+
+| What you see | What to do |
+|:--|:--|
+| `personal/consumer Google account (tier=free-tier)` | Run `/cc-agy-plugin:login --force` and pick your work account and its Gemini Enterprise plan. If it comes back, ask your admin whether a license is assigned to you. |
+| `Unsupported auth method: "oauth-business"` or `EINVAL: invalid argument, kqueue` | Both came from older plugin versions. Run the install command again to update. |
+| `/mcp` shows no servers, but the plugin is installed | Your company's Claude Code policy may block local MCP servers. `doctor` says so and prints the entry your admin needs to allow. |
+| `Claude Code: failed` during install | The line under it shows which `claude` command failed and why. |
+| Python is missing or too old | Install Python 3.10 or newer, then run the install command again. |
+
+Still stuck? [Open an issue](https://github.com/manishkjs/cc-agy-plugin/issues/new) with the `doctor` output. The repo is public, so remove emails, project IDs, tokens, and keys first.
 
 ---
 
@@ -143,17 +105,7 @@ More prompts, and what happens in a project with no tests, are in the [usage gui
 
 ### Quick questions (`ask_gemini` / `/agy`)
 
-Questions and read-only reviews skip the repo copy and run in one turn:
-
-- **AI Studio, Vertex AI, or gateway:** calls `google-genai` directly, with no coding-agent prompt or tools.
-- **Gemini Enterprise (`agy` CLI):** Enterprise sign-in requires the standalone `agy` CLI instead of the direct SDK, so the plugin runs `agy` locally inside an empty temporary folder (or a private per-conversation folder when resuming with `context_files`), sandboxed read-only where supported.
-- **Minimal prompt on `agy` `1.3.4+`:** On a new question, the plugin writes a tiny static custom agent into that folder (never touching `~/.gemini`) and passes `--agent`:
-  - Plain text: `.agents/agents/cc-agy-plugin-ask.md` with `tools: []`.
-  - Valid media attached: `.agents/agents/cc-agy-plugin-ask-media.md` with `read_file` on `agy` `1.5.31+` (or `view_file` on `1.3.4` to `1.5.30`).
-  - Both set `excludeDefaultComponents: true`, `inheritCustomizations: false`, and `inheritMcp: false` so `agy` skips its default coding-agent prompt, default tools, personal rules/skills/plugins, and MCP servers.
-- **Resume and fallback:** Follow-up questions with the same `context_files` pass `--conversation` without `--agent` (plain and media asks use separate conversation keys so a toolless chat is not reused for an attachment). On `agy` older than `1.3.4`, or if `agy` rejects the custom agent on turn 0 (cached for 15 minutes per binary and config folder, e.g. under an org policy), the plugin falls back to the default `agy` agent and resumes any saved default-agent conversation. Ephemeral `--settings` permission deny rules stay enabled whenever `agy` supports them (`1.5.8+`).
-
-Gemini Enterprise seats run through the standalone Antigravity CLI (`agy`). AI Studio keys, Vertex AI projects, and gateways run through the Google Antigravity Python SDK (and `google-genai` for `ask_gemini`). The plugin picks the right one for you.
+Questions and read-only reviews skip the repo copy and finish in one turn. On an API key, Vertex AI, or a gateway, the plugin calls the Gemini API directly. On a Gemini Enterprise seat it goes through the Antigravity CLI (`agy`), which that sign-in requires. The [technical reference](guides/reference.md#how-ask_gemini-runs-on-a-gemini-enterprise-seat) has the details.
 
 ---
 
@@ -174,14 +126,7 @@ A `gemini-4-hydrogen` worker turn is capped at `55` tool calls under `balanced` 
 
 ---
 
-## Connecting and choosing a profile
-
-| How you connect | Billing | Best fit |
-|:--|:--|:--|
-| Gemini Enterprise (`--auth gemini-enterprise`) | Included in your monthly Enterprise seat | Work accounts with assigned seats |
-| AI Studio key (`GEMINI_API_KEY`) | Pay-as-you-go on AI Studio | Individual developers |
-| Vertex AI (`GOOGLE_CLOUD_PROJECT`) | Pay-as-you-go on GCP | Cloud teams and CI/CD pipelines |
-| AI gateway (`--base-url`) | Managed by your gateway | Enterprises with a central proxy |
+## Choosing a profile
 
 | Profile | How models are chosen | Best when |
 |:--|:--|:--|
@@ -189,7 +134,9 @@ A `gemini-4-hydrogen` worker turn is capped at `55` tool calls under `balanced` 
 | `economy` | Keeps every call on `gemini-4-hydrogen` | Tight budgets and well-scoped tasks |
 | `quality` | Starts on `gemini-4-carbon` | Hard multi-file bugs and tricky logic |
 
-Set the profile with `--profile` or `CC_AGY_COST_PROFILE`, or pick any model directly (for example `gemini-4-hydrogen`, `gemini-4-neon`, or `gemini-4-carbon`). When running through the standalone `agy` CLI, the plugin automatically discovers the models offered to your signed-in seat via `agy models` (cached in `agy_model_catalog.json`) and maps an unavailable default to the closest offered model. Run `agy update` to stay on `1.5.31+` or `1.6.1+` (minimum supported is `1.1.12`; `1.3.4+` enables minimal `ask_gemini` prompts; `1.5.8+` adds ephemeral `--settings` deny rules; `1.6.1+` unifies browser Google sign-in under `oauth-personal` (which `/cc-agy-plugin:login` negotiates automatically from `agy acp` `authMethods`, alongside `/cc-agy-plugin:login --status --live` and `agy login --status`); recent builds, verified on `1.5.31`, skip rewriting an already-valid `agentapi` shim so sandboxed worker shell commands work on macOS Seatbelt without making `bin/` writable, though a concurrent interactive `agy` run launched via a different path string can rewrite that shared shim; Linux `bwrap` uses a disposable `tmpfs` for `bin/` when `bin/` is a real, unaliased directory). A few flags keep you in charge:
+Set the profile with `--profile` or `CC_AGY_COST_PROFILE`, or name a model directly. On a Gemini Enterprise seat, the plugin only uses models your seat offers. The [configuration guide](guides/configuration.md#antigravity-cli-versions) lists supported `agy` versions.
+
+A few flags keep you in charge:
 
 - `--no-auto-apply` holds every diff until you approve it.
 - `--max-daily-cents 500` sets a UTC daily spend cap.
@@ -204,7 +151,7 @@ Every flag and environment variable is in the [configuration guide](guides/confi
 
 We evaluate changes on a 26-task cross-language suite (10 Python, 10 Go, 6 TypeScript). The previous benchmark table (measured on earlier pre-Gemini-4 models) has been retired while fresh runs on the current `gemini-4-hydrogen`, `gemini-4-neon`, and `gemini-4-carbon` lineup are collected. See [guides/benchmarks.md](guides/benchmarks.md) for the suite breakdown.
 
-Prefer video? Watch the [4m 30s walkthrough](assets/walkthrough.mp4).
+Prefer video? Watch the [4m 30s walkthrough](https://github.com/manishkjs/cc-agy-plugin/releases/download/v0.4.4/walkthrough.mp4).
 
 ---
 
@@ -212,10 +159,11 @@ Prefer video? Watch the [4m 30s walkthrough](assets/walkthrough.mp4).
 
 | Guide | What it covers |
 |:--|:--|
-| [Setup](guides/setup.md) | One-command install, manual flags for each host, sign-in fixes, verifying the install |
-| [Usage](guides/usage.md) | Example prompts, slash commands, projects without tests |
+| [Your first task](guides/first-task.md) | A short walkthrough on a throwaway project: ask, fix, check cost, undo |
+| [Setup](guides/setup.md) | One-command install, manual flags for each host, sign-in fixes, uninstalling |
+| [Usage](guides/usage.md) | Common workflows, slash commands, projects without tests |
 | [Configuration](guides/configuration.md) | Connection modes, profiles, spend and project controls, Gemini Enterprise options, every flag and env var |
-| [Benchmarks](guides/benchmarks.md) | All 8 setups, the Antigravity before and after, pricing and routing notes |
+| [Benchmarks](guides/benchmarks.md) | The 26-task evaluation suite and its current status |
 | [FAQ](guides/faq.md) | Sandboxing, undo, spend caps, quota errors, where receipts live |
 | [Technical reference](guides/reference.md) | Architecture, rate card, the 18 MCP tools, batch file writing, guard hooks, repository layout, running tests |
 

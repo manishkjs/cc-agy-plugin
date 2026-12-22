@@ -325,6 +325,36 @@ def _write_unique_backup(path: Path, text: str, mode: int = 0o600) -> Path:
     return _write_unique_backup_bytes(path, text.encode("utf-8"), mode)
 
 
+def _write_managed_text_with_backup(
+    dst: Path,
+    text: str,
+    *,
+    mode: int | None = None,
+) -> tuple[bool, Path | None]:
+    """Write UTF-8 `text` to `dst`, backing up differing existing bytes verbatim.
+
+    Refuses directory destinations (including symlinks to directories). If `dst` is a file symlink
+    whose content differs (or is dangling), unlinks the symlink before writing so external targets
+    are never modified in place.
+    """
+    new_bytes = text.encode("utf-8")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_dir():
+        raise IsADirectoryError(f"refusing to overwrite directory destination: {dst}")
+    is_link = dst.is_symlink()
+    existing_bytes = dst.read_bytes() if dst.is_file() else None
+    if existing_bytes == new_bytes:
+        return False, None
+    backup = _write_unique_backup_bytes(dst, existing_bytes, 0o600) if existing_bytes is not None else None
+    if is_link:
+        dst.unlink()
+    if mode is not None:
+        _write_private(dst, text, mode)
+    else:
+        dst.write_bytes(new_bytes)
+    return True, backup
+
+
 def _toml_str(value: str) -> str:
     """TOML basic string (JSON string escapes are a valid subset)."""
     return json.dumps(str(value), ensure_ascii=False)
@@ -594,10 +624,10 @@ def upsert_codex_server_block(config_text: str, block: str, *, name: str = DEFAU
 
 
 def _write_private(path: Path, text: str, mode: int = 0o600) -> None:
-    """Write `text` to `path`, creating it with `mode` and tightening regular files (never symlink targets) to `mode`."""
+    """Write UTF-8 `text` to `path` with LF newlines, creating it with `mode` and tightening regular files to `mode`."""
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(text)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(text.encode("utf-8"))
     if not path.is_symlink():
         os.chmod(path, mode)
 
@@ -672,12 +702,13 @@ def install_codex(
         result["backup_path"] = str(backup)
     if existing != updated:
         _write_private(cfg, updated, cfg_mode)
+    skill_changed = False
     if CODEX_SKILL_SOURCE.is_file():
-        skill_dst.parent.mkdir(parents=True, exist_ok=True)
         skill_text = CODEX_SKILL_SOURCE.read_text(encoding="utf-8")
-        if not skill_dst.is_file() or skill_dst.read_text(encoding="utf-8") != skill_text:
-            skill_dst.write_text(skill_text, encoding="utf-8")
-    result["status"] = "installed" if existing != updated else "unchanged"
+        skill_changed, skill_backup = _write_managed_text_with_backup(skill_dst, skill_text)
+        if skill_backup is not None:
+            result["skill_backup_path"] = str(skill_backup)
+    result["status"] = "installed" if (existing != updated or skill_changed) else "unchanged"
     codex_bin = shutil.which("codex")
     if codex_bin:
         is_openai_codex = False
@@ -1159,11 +1190,12 @@ def install_agy(
     if existing != updated:
         _write_private(mcp_cfg_path, updated, cfg_mode)
 
+    skill_changed = False
     skill_text = CODEX_SKILL_SOURCE.read_text(encoding="utf-8") if CODEX_SKILL_SOURCE.is_file() else ""
     if skill_text:
-        skill_dst.parent.mkdir(parents=True, exist_ok=True)
-        if not skill_dst.is_file() or skill_dst.read_text(encoding="utf-8") != skill_text:
-            skill_dst.write_text(skill_text, encoding="utf-8")
+        skill_changed, skill_backup = _write_managed_text_with_backup(skill_dst, skill_text)
+        if skill_backup is not None:
+            result["skill_backup_path"] = str(skill_backup)
 
     plugin_dir.mkdir(parents=True, exist_ok=True)
     plugin_manifest = {
@@ -1176,17 +1208,26 @@ def install_agy(
         ),
     }
     plugin_json_text = json.dumps(plugin_manifest, indent=2, ensure_ascii=False) + "\n"
-    if not plugin_json_path.is_file() or plugin_json_path.read_text(encoding="utf-8") != plugin_json_text:
-        plugin_json_path.write_text(plugin_json_text, encoding="utf-8")
     plugin_mcp_text = json.dumps({"mcpServers": {name: entry}}, indent=2, ensure_ascii=False) + "\n"
-    if not plugin_mcp_path.is_file() or plugin_mcp_path.read_text(encoding="utf-8") != plugin_mcp_text:
-        _write_private(plugin_mcp_path, plugin_mcp_text, 0o600)
+    plugin_targets: list[tuple[Path, str, int | None]] = [
+        (plugin_json_path, plugin_json_text, None),
+        (plugin_mcp_path, plugin_mcp_text, 0o600),
+    ]
     if skill_text:
-        plugin_skill_path.parent.mkdir(parents=True, exist_ok=True)
-        if not plugin_skill_path.is_file() or plugin_skill_path.read_text(encoding="utf-8") != skill_text:
-            plugin_skill_path.write_text(skill_text, encoding="utf-8")
+        plugin_targets.append((plugin_skill_path, skill_text, None))
 
-    result["status"] = "installed" if existing != updated else "unchanged"
+    plugin_changed = False
+    plugin_backups: list[str] = []
+    for target_path, target_text, target_mode in plugin_targets:
+        changed, backup_path = _write_managed_text_with_backup(target_path, target_text, mode=target_mode)
+        if changed:
+            plugin_changed = True
+        if backup_path is not None:
+            plugin_backups.append(str(backup_path))
+    if plugin_backups:
+        result["plugin_backup_paths"] = plugin_backups
+
+    result["status"] = "installed" if (existing != updated or skill_changed or plugin_changed) else "unchanged"
     return result
 
 
@@ -1647,22 +1688,16 @@ def install_cursor(
     skill_changed = False
     skill_text = CODEX_SKILL_SOURCE.read_text(encoding="utf-8") if CODEX_SKILL_SOURCE.is_file() else ""
     if skill_text:
-        skill_dst.parent.mkdir(parents=True, exist_ok=True)
-        if not skill_dst.is_file() or skill_dst.read_text(encoding="utf-8") != skill_text:
-            skill_dst.write_text(skill_text, encoding="utf-8")
-            skill_changed = True
+        skill_changed, skill_backup = _write_managed_text_with_backup(skill_dst, skill_text)
+        if skill_backup is not None:
+            result["skill_backup_path"] = str(skill_backup)
 
     rule_changed = False
     rule_text = rule_src.read_text(encoding="utf-8") if rule_src.is_file() else ""
     if rule_text:
-        rule_dst.parent.mkdir(parents=True, exist_ok=True)
-        existing_rule = rule_dst.read_text(encoding="utf-8") if rule_dst.is_file() else ""
-        if existing_rule != rule_text:
-            if existing_rule:
-                rule_backup = _write_unique_backup(rule_dst, existing_rule, 0o600)
-                result["rule_backup_path"] = str(rule_backup)
-            rule_dst.write_text(rule_text, encoding="utf-8")
-            rule_changed = True
+        rule_changed, rule_backup = _write_managed_text_with_backup(rule_dst, rule_text)
+        if rule_backup is not None:
+            result["rule_backup_path"] = str(rule_backup)
 
     result["status"] = "installed" if (existing != updated or skill_changed or rule_changed) else "unchanged"
     return result
@@ -3026,7 +3061,7 @@ def run_interactive_wizard(
         _tty_select_dropdown(
             "3. Model preset",
             [
-                ("balanced", "Balanced — gemini-4-hydrogen default, escalates to gemini-4-carbon (Recommended)"),
+                ("balanced", "Balanced — gemini-4-hydrogen default, escalates to gemini-4-neon (Recommended)"),
                 ("quality", "Quality — gemini-4-carbon default"),
                 ("economy", "Economy — lowest-cost worker routing"),
             ],

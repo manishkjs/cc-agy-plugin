@@ -16,7 +16,7 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from scripts.pre_tool_guard import is_strict_mode_enabled, lint_delegation_prompt  # noqa: E402
-from server.jobs import (  # noqa: E402
+from server.job_git_utils import (  # noqa: E402
     _is_ephemeral_build_or_test_artifact,
     _matches_allowed_paths,
     capture_live_workspace_diff,
@@ -185,7 +185,7 @@ def verify_workspace_provenance(
     def _is_escalated_lead_editable(fpath: str) -> bool:
         if not escalated_lead_scopes or escalated_exempted_files >= 3:
             return False
-        from server.jobs import _is_test_file_path
+        from server.ast_regression_guards import _is_test_file_path
 
         for esc_files, esc_allowed, _was_applied in escalated_lead_scopes:
             if (

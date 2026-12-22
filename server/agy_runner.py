@@ -19,6 +19,7 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -675,6 +676,65 @@ def extract_sqlite_session_telemetry(save_dir: str | Path | None) -> dict[str, A
     return out
 
 
+async def _drain_single_stream(stream: Any, on_item: Any) -> None:
+    """Drain one async or sync response stream, swallowing stream-originated errors only.
+
+    Awaiting the child task via `asyncio.wait({child})` never raises the child's own exception or
+    replayed `asyncio.CancelledError` (such as a timed-out or user-cancelled SDK `ChatResponse`),
+    so `except asyncio.CancelledError` fires strictly for a live cancellation or `wait_for`
+    timeout targeting the caller across Python 3.10 through 3.13+.
+    """
+    if hasattr(stream, "__aiter__"):
+        active = True
+
+        async def _consume() -> None:
+            async for item in stream:
+                if not active:
+                    return
+                on_item(item)
+
+        child = asyncio.create_task(_consume())
+        try:
+            await asyncio.wait({child})
+        except asyncio.CancelledError:
+            active = False
+            if not child.done():
+                child.cancel()
+                try:
+                    await asyncio.wait({child}, timeout=0.5)
+                finally:
+                    if not child.done():
+                        child.add_done_callback(
+                            lambda t: None if t.cancelled() else t.exception()
+                        )
+                    elif not child.cancelled():
+                        child.exception()
+            elif not child.cancelled():
+                child.exception()
+            raise
+        if not child.cancelled():
+            child.exception()
+    elif hasattr(stream, "__iter__"):
+        current = asyncio.current_task()
+        prior_cancels = (
+            current.cancelling()
+            if (sys.version_info >= (3, 11) and current is not None)
+            else 0
+        )
+        try:
+            for item in stream:
+                on_item(item)
+        except asyncio.CancelledError:
+            if (
+                sys.version_info >= (3, 11)
+                and current is not None
+                and current.cancelling() > prior_cancels
+            ):
+                raise
+        except Exception:  # allow-silent-except: best-effort sync response stream drain
+            pass
+
+
 async def drain_response_streams(
     resp: Any,
     tool_calls_out: list[dict[str, Any]],
@@ -686,27 +746,11 @@ async def drain_response_streams(
 
     tc_stream = getattr(resp, "tool_calls", None)
     if tc_stream is not None:
-        try:
-            if hasattr(tc_stream, "__aiter__"):
-                async for tc in tc_stream:
-                    tool_calls_out.append(_serialize_tool_call(tc))
-            elif hasattr(tc_stream, "__iter__"):
-                for tc in tc_stream:
-                    tool_calls_out.append(_serialize_tool_call(tc))
-        except (Exception, asyncio.CancelledError):
-            pass
+        await _drain_single_stream(tc_stream, lambda tc: tool_calls_out.append(_serialize_tool_call(tc)))
 
     th_stream = getattr(resp, "thoughts", None)
     if th_stream is not None:
-        try:
-            if hasattr(th_stream, "__aiter__"):
-                async for th in th_stream:
-                    thoughts_out.append(str(getattr(th, "text", th)))
-            elif hasattr(th_stream, "__iter__"):
-                for th in th_stream:
-                    thoughts_out.append(str(getattr(th, "text", th)))
-        except (Exception, asyncio.CancelledError):
-            pass
+        await _drain_single_stream(th_stream, lambda th: thoughts_out.append(str(getattr(th, "text", th))))
 
 
 def _serialize_tool_call(tc: Any) -> dict[str, Any]:
@@ -2930,7 +2974,10 @@ async def _run_sdk_worker(request: dict[str, Any]) -> dict[str, Any]:
                             drain_response_streams(resp, tool_calls_log, thoughts_log),
                             timeout=3.0,
                         )
-                    except (Exception, asyncio.CancelledError):
+                    except asyncio.CancelledError as drain_exc:
+                        if not _is_own_prewalk_cancel(drain_exc, prewalk_state):
+                            raise
+                    except Exception:  # allow-silent-except: best-effort stream drain after prewalk cancel
                         pass
                 if not turn_usage_added:
                     turn_usage = extract_usage_from_session(agent_ref, resp)
@@ -3070,14 +3117,28 @@ async def _run_sdk_worker(request: dict[str, Any]) -> dict[str, Any]:
 
 
 def _is_own_prewalk_cancel(exc: BaseException, prewalk_state: Mapping[str, Any]) -> bool:
-    """Return True when `exc` comes from the prewalk's own turn cancel, not a timeout or real cancel."""
+    """Return True when `exc` is the SDK cancel triggered by prewalk's first-edit hook."""
     if prewalk_state.get("first_edit_path") is None:
         return False
-    current = asyncio.current_task()
-    if current is not None and current.cancelling():
+    try:
+        from google.antigravity import types as ag_types
+
+        cancel_cls = ag_types.AntigravityCancelledError
+    except (ImportError, AttributeError):
         return False
-    if isinstance(exc, asyncio.TimeoutError) and not isinstance(exc, asyncio.CancelledError):
+    # On Python 3.10, `asyncio.wait_for` wraps an inner task's CancelledError subclass in a
+    # plain `asyncio.CancelledError` and preserves the original SDK exception as `__context__`.
+    is_sdk_cancel = isinstance(exc, cancel_cls) or (
+        sys.version_info < (3, 11)
+        and type(exc) is asyncio.CancelledError
+        and isinstance(exc.__context__, cancel_cls)
+    )
+    if not is_sdk_cancel:
         return False
+    if sys.version_info >= (3, 11):
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            return False
     return True
 
 
