@@ -715,7 +715,8 @@ def evaluate_strict_pre_tool_use(
             )
             if classification == "workspace" and tool_name in ("Edit", "Write"):
                 try:
-                    from server.jobs import _is_test_file_path, _matches_allowed_paths
+                    from server.ast_regression_guards import _is_test_file_path
+                    from server.job_git_utils import _matches_allowed_paths
 
                     esc_data_root, sess_summary = _get_data_root_and_summary()
                     rel_edit = res_edit.relative_to(ws_root).as_posix()

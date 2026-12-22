@@ -45,6 +45,7 @@ from server.genai_client import (
     close_genai_client as _close_genai_client,
     extract_usage_metadata,
 )
+from server.media_types import MEDIA_TYPES, PROMPT_MEDIA_PATH_RE
 from server.receipts import (
     ReceiptStore,
     enforce_daily_budget,
@@ -82,20 +83,6 @@ MAX_MEDIA_BYTES = 14_000_000
 MAX_SPEC_BYTES = 8_000_000
 DEPS_BATCH_SIZE = 12
 DEPS_PARALLEL = 6
-
-MEDIA_TYPES: dict[str, str] = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".heic": "image/heic",
-    ".heif": "image/heif",
-    ".mp4": "video/mp4",
-    ".mov": "video/quicktime",
-    ".webm": "video/webm",
-    ".mpeg": "video/mpeg",
-    ".pdf": "application/pdf",
-}
 
 VIDEO_MEDIA_EXTENSIONS: frozenset[str] = frozenset({".mp4", ".mov", ".webm", ".mpeg"})
 
@@ -879,13 +866,6 @@ def collect_media_files(ws_root: Path, media_paths: list[str]) -> tuple[list[dic
     return parts, attached
 
 
-_MEDIA_EXT_PATTERN = "|".join(re.escape(ext.lstrip(".")) for ext in sorted(MEDIA_TYPES))
-_PROMPT_MEDIA_PATH_RE = re.compile(
-    rf"(?<![A-Za-z0-9_://.-])([A-Za-z0-9_./-]+\.(?:{_MEDIA_EXT_PATTERN}))(?![A-Za-z0-9_.-])",
-    re.IGNORECASE,
-)
-
-
 def extract_workspace_media_paths(ws_root: Path, *texts: str) -> list[str]:
     """Extract workspace-relative multimodal paths referenced in `texts` that exist on disk."""
     ws_resolved = ws_root.resolve()
@@ -894,7 +874,7 @@ def extract_workspace_media_paths(ws_root: Path, *texts: str) -> list[str]:
     for text in texts:
         if not text:
             continue
-        for match in _PROMPT_MEDIA_PATH_RE.finditer(text):
+        for match in PROMPT_MEDIA_PATH_RE.finditer(text):
             raw_cand = match.group(1).strip().lstrip("./")
             if not raw_cand or ".." in Path(raw_cand).parts or Path(raw_cand).is_absolute():
                 continue

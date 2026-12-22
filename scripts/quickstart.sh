@@ -106,7 +106,7 @@ AGENT / CLAUDE CODE — RUN THIS INTERACTIVE DROPDOWN ONBOARDING NOW:
        * "Enterprise AI Gateway" — Route through a LiteLLM or Bifrost gateway URL
    - Question 2 (header: "Preset"): "Which model routing preset do you want?"
      Options:
-       * "Balanced (Recommended)" — Default worker gemini-4-hydrogen, escalates to gemini-4-carbon
+       * "Balanced (Recommended)" — Default worker gemini-4-hydrogen, escalates to gemini-4-neon
        * "Quality" — Default worker gemini-4-carbon
        * "Economy" — Lowest-cost worker routing
 

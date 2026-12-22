@@ -78,6 +78,20 @@ Before each `agy` run the plugin asks the gateway which `agy-cli/<model>` entrie
 
 Run `python3 -m server.install --doctor` to see the seat mode, tier, location, and Bifrost policy status. Add `--probe-oidc` to also query the gateway once and print how many `agy` models the key may use.
 
+## Antigravity CLI versions
+
+Gemini Enterprise seats run through the standalone Antigravity CLI (`agy`). The installer downloads it for you, and `agy update` keeps it current. The plugin reads the models your seat offers from `agy models` (cached in `agy_model_catalog.json`) and maps an unavailable default to the closest one offered.
+
+| `agy` version | What it adds |
+|:--|:--|
+| `1.1.12` | Oldest supported version |
+| `1.3.4` | Smaller prompts for `ask_gemini` |
+| `1.5.8` | Per-run `--settings` deny rules |
+| `1.5.31` | Skips rewriting a valid `agentapi` shim, so sandboxed shell commands work on macOS |
+| `1.6.1` | One browser sign-in (`oauth-personal`) for personal and Enterprise accounts; `/cc-agy-plugin:login` picks the method `agy` offers |
+
+On macOS, an interactive `agy` session started through a different path can rewrite the shared `agentapi` shim while a worker runs. On Linux, each job gets its own temporary `bin/` when that folder is a real directory.
+
 ## Installer flags and runtime configuration
 
 Pass `--host codex|claude|cursor|opencode|agy|all`, `--auth`, `--profile`, `--project`, `--allowed-projects`, `--blocked-projects`, `--no-auto-apply`, `--location`, `--base-url`, `--gateway-wire`, `--max-daily-cents`, or `--strict` to `python3 -m server.install`. Codex and Antigravity installs also add the guard hooks (see [Guard hooks on every host](reference.md#guard-hooks-on-every-host)); skip them with `--no-codex-hooks` / `--no-agy-hooks`, or remove only ours later with `--host codex|agy --uninstall-hooks`. For a single session without installing, run `claude --plugin-dir /path/to/cc-agy-plugin`.

@@ -17,7 +17,6 @@ import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -108,7 +107,9 @@ from server.job_git_utils import (
     _snapshot_untracked_hashes as _snapshot_untracked_hashes,
     _split_diff_by_file as _split_diff_by_file,
     _strip_dot_slash as _strip_dot_slash,
+    capture_live_workspace_diff as capture_live_workspace_diff,
     resolve_budget as resolve_budget,
+    skips_untracked_scan as skips_untracked_scan,
     validate_acceptance as validate_acceptance,
     validate_allowed_paths as validate_allowed_paths,
     validate_plan as validate_plan,
@@ -172,81 +173,6 @@ from server.acceptance_runner import (
 from server.job_apply_mixin import JobApplyMixin
 from server.job_qa_mixin import JobQAMixin
 from server.job_salvage_mixin import JobSalvageMixin
-
-def skips_untracked_scan(workspace_root: Path) -> bool:
-    """Return True when listing untracked files under `workspace_root` would walk a whole disk.
-
-    That happens when the host was started in the user's home folder (or a filesystem root)
-    and that folder is a git repo: every file under it is "untracked", so `git add -N .`
-    takes far longer than a host waits for the MCP handshake. Tracked changes are still diffed.
-    """
-    from server.runtime_env import user_home
-
-    try:
-        resolved = Path(workspace_root).resolve()
-        if resolved == Path(resolved.anchor):
-            return True
-        return resolved == user_home().resolve()
-    except OSError:
-        return False
-
-
-def capture_live_workspace_diff(
-    workspace_root: Path,
-    *,
-    baseline_head_sha: str | None = None,
-) -> str:
-    """Capture the unified diff of workspace_root against baseline_head_sha (or HEAD) including untracked files.
-
-    Uses a temporary GIT_INDEX_FILE copy so the host repository's real git index is
-    never mutated. Untracked files are left out when `skips_untracked_scan` is True.
-    """
-    git_dir_res = _run_git(["rev-parse", "--git-dir"], cwd=workspace_root, check=False)
-    if git_dir_res.returncode != 0:
-        return ""
-    raw_git_dir = Path(git_dir_res.stdout.strip())
-    git_dir = raw_git_dir if raw_git_dir.is_absolute() else (workspace_root / raw_git_dir).resolve()
-    real_index = git_dir / "index"
-
-    target_ref = "HEAD"
-    if baseline_head_sha:
-        verify_ref = _run_git(["rev-parse", "--verify", f"{baseline_head_sha}^{{commit}}"], cwd=workspace_root, check=False)
-        if verify_ref.returncode == 0:
-            target_ref = baseline_head_sha
-
-    with tempfile.NamedTemporaryFile(prefix="cc-agy-idx-", delete=False) as tmp_idx:
-        tmp_index_path = Path(tmp_idx.name)
-    try:
-        if real_index.exists():
-            shutil.copy2(real_index, tmp_index_path)
-        else:
-            tmp_index_path.unlink(missing_ok=True)
-        index_env = {"GIT_INDEX_FILE": str(tmp_index_path)}
-        if not skips_untracked_scan(workspace_root):
-            _git_raw(
-                ["-c", "core.quotePath=false", "add", "-N", "."],
-                cwd=str(workspace_root),
-                env_overrides=index_env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
-        diff_res = _git_raw(
-            ["-c", "core.quotePath=false", "diff", "--binary", "--no-renames", target_ref],
-            cwd=str(workspace_root),
-            env_overrides=index_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        return diff_res.stdout if diff_res.returncode == 0 else ""
-    finally:
-        tmp_index_path.unlink(missing_ok=True)
-
 
 class _DirTreeSnapshot(dict[str, bytes]):
     """Byte and metadata snapshot of a file or directory tree under .git."""

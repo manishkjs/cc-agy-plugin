@@ -14,6 +14,14 @@ Paste this single command into **Claude Code** or a **terminal**:
 curl -fsSL https://raw.githubusercontent.com/manishkjs/cc-agy-plugin/main/scripts/quickstart.sh | bash
 ```
 
+To read the script before running it:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/manishkjs/cc-agy-plugin/main/scripts/quickstart.sh -o quickstart.sh
+less quickstart.sh
+bash quickstart.sh
+```
+
 What happens next:
 1. **Pick from dropdowns.** Inside Claude Code, two dropdowns ask how you connect (`Gemini Enterprise Seat`, `Google AI Studio API Key`, `Vertex AI`, or `AI Gateway`) and which model preset you want (`Balanced`, `Quality`, or `Economy`). In a regular terminal, an arrow-key (`↑/↓`) selector opens instead.
 2. **Sign in to Gemini Enterprise in one step.** On a local Mac or desktop, your browser opens and `agy` saves your sign-in, with nothing to paste. Over SSH or on a remote VM, you get a sign-in link: open it, sign in, click **Copy to Clipboard** on the Antigravity page, and paste the code back into chat. Either way, the plugin then records your Gemini Enterprise license and project, so your first `agy` call works right away. Signing in from a second tab reuses the same link instead of breaking the first one.
@@ -42,7 +50,15 @@ Or clone manually if you prefer working from your own directory:
 
 ```bash
 git clone https://github.com/manishkjs/cc-agy-plugin && cd cc-agy-plugin
+# Preview the changes without writing anything:
+sh scripts/py.sh server/install.py --host claude --auth gemini-enterprise --dry-run
+# Install, sign in, then check:
+sh scripts/py.sh server/install.py --host claude --auth gemini-enterprise
+bash scripts/agy_signin.sh
+sh scripts/py.sh server/install.py --doctor --human --auth gemini-enterprise
 ```
+
+`scripts/py.sh` finds a Python 3.10+ for you.
 
 ## 2. Manual setup by host and connection (optional)
 
@@ -160,5 +176,33 @@ For every flag and fallback rule, see [Configuration](configuration.md), [Authen
 | OpenCode | Start `opencode` in your project and type `/doctor` (or run `opencode mcp list` to confirm `agy` is enabled) |
 | Codex | Start `codex` in your project and ask: `"Run doctor to verify my Gemini setup."` |
 | Antigravity | Start `agy` in your project (or run `agy mcp list` to confirm `agy` is registered) and ask: `"Run doctor to verify my Gemini setup."` |
+
+Next, try [your first task](first-task.md) on a throwaway project.
+
+## 4. Uninstall
+
+**Claude Code**
+
+```bash
+claude plugin uninstall cc-agy-plugin@cc-agy
+claude plugin marketplace remove cc-agy
+```
+
+**Codex and Antigravity:** remove the guard hooks first, from the plugin folder (`~/.local/share/cc-agy-plugin/repo`, or your own clone), then delete the entries listed under [What `--host` sets up](#what---host-sets-up).
+
+```bash
+sh scripts/py.sh server/install.py --host codex --uninstall-hooks   # or --host agy
+```
+
+**Cursor and OpenCode:** delete the entries and files listed in the same table. The installer keeps a `.bak-*` copy of any config file it changed.
+
+**Downloaded files, for every host:** revert any jobs you want to undo first, because the backups live in the second folder.
+
+```bash
+rm -rf ~/.local/share/cc-agy-plugin   # plugin code, its Python environment, and the bundled agy
+rm -rf ~/.cache/cc-agy-plugin         # receipts and undo backups
+```
+
+This does not sign you out of Antigravity. Run `agy logout` before deleting the files if you want that too.
 
 [Back to the README](../README.md)

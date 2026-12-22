@@ -3026,7 +3026,7 @@ def run_interactive_wizard(
         _tty_select_dropdown(
             "3. Model preset",
             [
-                ("balanced", "Balanced — gemini-4-hydrogen default, escalates to gemini-4-carbon (Recommended)"),
+                ("balanced", "Balanced — gemini-4-hydrogen default, escalates to gemini-4-neon (Recommended)"),
                 ("quality", "Quality — gemini-4-carbon default"),
                 ("economy", "Economy — lowest-cost worker routing"),
             ],

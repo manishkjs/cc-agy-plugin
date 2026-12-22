@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import textwrap
 from typing import Any
 
@@ -506,6 +507,11 @@ def test_own_prewalk_cancel_is_tolerated_but_timeouts_and_real_cancels_are_not()
     assert asyncio.run(check(edited, ag_types.AntigravityCancelledError())) is True
     assert asyncio.run(check({"first_edit_path": None}, ag_types.AntigravityCancelledError())) is False
     assert asyncio.run(check(edited, TimeoutError("slow"))) is False
+
+    if sys.version_info < (3, 11):
+        # No Task.cancelling() here, so a plain CancelledError must always count as a real cancel.
+        assert asyncio.run(check(edited, asyncio.CancelledError())) is False
+        return
 
     async def cancelled_task() -> bool:
         task = asyncio.current_task()

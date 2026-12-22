@@ -13,9 +13,7 @@ import subprocess
 import threading
 import time
 from typing import Any, Mapping
-import urllib.error
 import urllib.parse
-import urllib.request
 
 from server.env_flags import (
     COST_PROFILE_ENV_KEYS as COST_PROFILE_ENV_KEYS,
@@ -790,11 +788,6 @@ _ALLOWED_AUDIENCE_PREFIXES: tuple[str, ...] = (
 _AUDIENCE_METACHAR_RE = re.compile(r"[\s\x00-\x1f\x7f&|;<>`$\"'%^!()]")
 
 
-class _NoMetadataRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        raise urllib.error.HTTPError(req.full_url, code, f"Metadata server redirect rejected ({code})", headers, fp)
-
-
 def clear_oidc_token_cache() -> None:
     """Clear cached OIDC identity tokens (used by tests and credential rotation)."""
     with _OIDC_CACHE_LOCK:
@@ -1048,17 +1041,10 @@ def _is_cached_oidc_fresh(
 def _fetch_metadata_identity_token(audience: str, *, timeout: float = 3.0) -> str:
     query = urllib.parse.urlencode({"audience": audience, "format": "full"})
     meta_url = f"http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity?{query}"
-    req = urllib.request.Request(
-        meta_url,
-        headers={"Metadata-Flavor": "Google"},
-        method="GET",
-    )
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        _NoMetadataRedirectHandler(),
-    )
-    with opener.open(req, timeout=timeout) as resp:
-        token = resp.read(16_384).decode("utf-8", errors="replace").strip()
+    # Imported here: `urllib.request` pulls in the HTTP and TLS stack, which hooks never need.
+    from server.metadata_http import read_metadata_text
+
+    token = read_metadata_text(meta_url, timeout=timeout)
     if not _is_valid_oidc_jwt(token, expected_audience=audience):
         raise RuntimeError("Metadata server returned an empty or malformed OIDC identity token")
     return token

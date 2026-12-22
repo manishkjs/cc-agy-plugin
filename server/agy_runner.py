@@ -19,6 +19,7 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -3073,10 +3074,16 @@ def _is_own_prewalk_cancel(exc: BaseException, prewalk_state: Mapping[str, Any])
     """Return True when `exc` comes from the prewalk's own turn cancel, not a timeout or real cancel."""
     if prewalk_state.get("first_edit_path") is None:
         return False
-    current = asyncio.current_task()
-    if current is not None and current.cancelling():
+    if sys.version_info >= (3, 11):
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            return False
+    elif type(exc) is asyncio.CancelledError:
+        # Python 3.10 has no Task.cancelling(). A plain CancelledError may be a real cancel, so
+        # never treat it as ours; the SDK reports its own cancel with a more specific type.
         return False
-    if isinstance(exc, asyncio.TimeoutError) and not isinstance(exc, asyncio.CancelledError):
+    # On Python 3.10 `asyncio.TimeoutError` and the builtin `TimeoutError` are different classes.
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) and not isinstance(exc, asyncio.CancelledError):
         return False
     return True
 

@@ -14,7 +14,7 @@ Start each command with the `ROOT=...` lines shown below. They find the plugin e
      - `Google Cloud Vertex AI` — Pay-as-you-go with a Google Cloud project and ADC
      - `Enterprise AI Gateway` — Route through a LiteLLM or Bifrost gateway URL
    - **Model preset** (`header: "Preset"`): *"Which model routing preset do you want?"*
-     - `Balanced (Recommended)` — Default worker `gemini-4-hydrogen`, escalates to `gemini-4-carbon`
+     - `Balanced (Recommended)` — Default worker `gemini-4-hydrogen`, escalates to `gemini-4-neon`
      - `Quality` — Default worker `gemini-4-carbon`
      - `Economy` — Lowest-cost worker routing
 

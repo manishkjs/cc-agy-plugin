@@ -71,6 +71,8 @@ for rel in \
   server/jobs.py \
   server/main.py \
   server/mcp_stdio.py \
+  server/media_types.py \
+  server/metadata_http.py \
   server/model_routes.py \
   server/prewalk.py \
   server/rate_card.json \

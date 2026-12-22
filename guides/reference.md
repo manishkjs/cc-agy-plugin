@@ -71,6 +71,18 @@ Configured Gemini model rates in `server/regions.py` and Claude lead rates in `s
 | `doctor` | Zero-network readiness check: verifies MCP tools, `cost_profile`, auth config (redacting keys and tokens), daily budget status, installed SDKs, git workspace status, detected language test runner, and receipt store writability. |
 | `delegate_to_gemini` | Synchronous convenience wrapper: runs `delegate_start(..., wait=true)` and automatically calls `delegate_apply` when `status == "ok"` and behavioral checks pass (leaving `checkpoint`, `needs_input`, and escalated jobs unapplied without flagging `is_error`). |
 
+## How `ask_gemini` runs on a Gemini Enterprise seat
+
+- **AI Studio, Vertex AI, or gateway:** calls `google-genai` directly, with no coding-agent prompt or tools.
+- **Gemini Enterprise (`agy` CLI):** Enterprise sign-in requires the standalone `agy` CLI instead of the direct SDK, so the plugin runs `agy` locally inside an empty temporary folder (or a private per-conversation folder when resuming with `context_files`), sandboxed read-only where supported.
+- **Minimal prompt on `agy` `1.3.4+`:** On a new question, the plugin writes a tiny static custom agent into that folder (never touching `~/.gemini`) and passes `--agent`:
+  - Plain text: `.agents/agents/cc-agy-plugin-ask.md` with `tools: []`.
+  - Valid media attached: `.agents/agents/cc-agy-plugin-ask-media.md` with `read_file` on `agy` `1.5.31+` (or `view_file` on `1.3.4` to `1.5.30`).
+  - Both set `excludeDefaultComponents: true`, `inheritCustomizations: false`, and `inheritMcp: false` so `agy` skips its default coding-agent prompt, default tools, personal rules/skills/plugins, and MCP servers.
+- **Resume and fallback:** Follow-up questions with the same `context_files` pass `--conversation` without `--agent` (plain and media asks use separate conversation keys so a toolless chat is not reused for an attachment). On `agy` older than `1.3.4`, or if `agy` rejects the custom agent on turn 0 (cached for 15 minutes per binary and config folder, e.g. under an org policy), the plugin falls back to the default `agy` agent and resumes any saved default-agent conversation. Ephemeral `--settings` permission deny rules stay enabled whenever `agy` supports them (`1.5.8+`).
+
+Gemini Enterprise seats run through the standalone Antigravity CLI (`agy`). AI Studio keys, Vertex AI projects, and gateways run through the Google Antigravity Python SDK (and `google-genai` for `ask_gemini`). The plugin picks the right one for you.
+
 ## Batch file writing
 
 Large changes usually cost the most where the Lead types file after file. `delegate_file_batch` moves only the typing: the Lead still explores, plans, and reviews, then hands the plan over as one JSON file.
@@ -80,7 +92,7 @@ flowchart LR
   L["Lead writes plan JSON"] --> V["validate_batch_plan<br/>(no model call)"]
   V -->|problems with JSON paths| L
   V --> G["dependency graph<br/>bounded parallel"]
-  G --> W1["writer: Gemini Flash<br/>attempt 1"]
+  G --> W1["writer: Gemini Hydrogen<br/>attempt 1"]
   W1 -->|checks fail| W2["attempt 2<br/>+ failure output"]
   W2 -->|checks fail| W3["attempt 3: Claude<br/>claude -p, no tools"]
   W1 & W2 & W3 -->|checks pass| C["isolated job copy"]
