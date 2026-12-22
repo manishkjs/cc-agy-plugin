@@ -136,11 +136,11 @@ The plugin detects the wire format from the gateway path: Gemini `/v1beta/models
 
 | Host | Flag | What the installer writes |
 |:--|:--|:--|
-| Claude Code | `--host claude` | The Claude Code plugin, with your non-secret settings forwarded as plugin `userConfig` |
-| Cursor | `--host cursor` | The `agy` MCP server in `~/.cursor/mcp.json` and the routing skill in `~/.cursor/skills/cc-agy-plugin/SKILL.md` |
-| OpenCode | `--host opencode` | `mcp.agy` in `~/.config/opencode/opencode.json`, the global skill, the `/agy`, `/delegate`, `/doctor`, `/jobs`, and `/cost` slash commands, and the `@gemini-delegator` subagent |
-| Codex | `--host codex` | Non-secret plugin settings in `~/.codex/config.toml` |
-| Antigravity | `--host agy` | `~/.gemini/config/mcp_config.json`, `~/.gemini/config/skills/cc-agy-plugin/SKILL.md`, and `~/.gemini/config/plugins/cc-agy-plugin/` |
+| Claude Code | `--host claude` | The `cc-agy-plugin@cc-agy` plugin and local `cc-agy` marketplace, with your non-secret settings forwarded as plugin `userConfig` |
+| Cursor | `--host cursor` | The `agy` MCP server in `~/.cursor/mcp.json`, the routing skill in `~/.cursor/skills/cc-agy-plugin/SKILL.md`, and the coexistence rule in `~/.cursor/rules/cc-agy-coexistence.mdc` |
+| OpenCode | `--host opencode` | `mcp.agy` in `~/.config/opencode/opencode.json`, `~/.config/opencode/skills/cc-agy-plugin/SKILL.md`, the `/agy`, `/delegate`, `/doctor`, `/jobs`, `/cost`, and `/login` commands in `~/.config/opencode/commands/`, `~/.config/opencode/agents/gemini-delegator.md`, and `~/.config/opencode/.cc-agy-plugin-assets.json` |
+| Codex | `--host codex` | Plugin settings and `[features] codex_hooks = true` in `~/.codex/config.toml`, guard hooks in `~/.codex/hooks.json`, and the routing skill in `~/.codex/skills/cc-agy-plugin/SKILL.md` |
+| Antigravity | `--host agy` | `~/.gemini/config/mcp_config.json`, guard hooks in `~/.gemini/config/hooks.json`, `~/.gemini/config/skills/cc-agy-plugin/SKILL.md`, and `~/.gemini/config/plugins/cc-agy-plugin/` |
 | Every host | `--host all` | All of the above (this is the default) |
 
 <details>
@@ -181,28 +181,36 @@ Next, try [your first task](first-task.md) on a throwaway project.
 
 ## 4. Uninstall
 
+**Before you uninstall:** revert any worker jobs you still want to undo. On Claude Code, receipts and undo backups live in Claude Code's `CLAUDE_PLUGIN_DATA` directory (typically `~/.claude/plugins/data/<plugin-id>/`), which `claude plugin uninstall` deletes by default unless you pass `--keep-data`. On other hosts, they live in `~/.cache/cc-agy-plugin` (or `$CC_AGY_DATA_DIR`).
+
+If you also want to sign out of Antigravity CLI, run logout before deleting `~/.local/share/cc-agy-plugin`:
+
+```bash
+~/.local/share/cc-agy-plugin/bin/agy logout   # or `agy logout` if agy is on your PATH
+```
+
 **Claude Code**
 
 ```bash
-claude plugin uninstall cc-agy-plugin@cc-agy
+claude plugin uninstall cc-agy-plugin@cc-agy   # add --keep-data to keep receipts and undo backups
 claude plugin marketplace remove cc-agy
 ```
 
-**Codex and Antigravity:** remove the guard hooks first, from the plugin folder (`~/.local/share/cc-agy-plugin/repo`, or your own clone), then delete the entries listed under [What `--host` sets up](#what---host-sets-up).
+**Codex and Antigravity:** remove the guard hooks first, from the plugin folder (`~/.local/share/cc-agy-plugin/repo`, or your own clone), then delete the remaining entries and files listed for that host under [What `--host` sets up](#what---host-sets-up). For Codex, `--uninstall-hooks` leaves `[features] codex_hooks = true` in `~/.codex/config.toml` in case other hooks need it; remove that setting too if you do not use Codex hooks.
 
 ```bash
 sh scripts/py.sh server/install.py --host codex --uninstall-hooks   # or --host agy
 ```
 
-**Cursor and OpenCode:** delete the entries and files listed in the same table. The installer keeps a `.bak-*` copy of any config file it changed.
+**Cursor and OpenCode:** delete the entries and files listed for that host under [What `--host` sets up](#what---host-sets-up). The installer saves a `.bak-*` copy next to any pre-existing config or asset file it replaced; restore those backups if you had your own files there before installing.
 
-**Downloaded files, for every host:** revert any jobs you want to undo first, because the backups live in the second folder.
+**Downloaded files, for every host:**
 
 ```bash
 rm -rf ~/.local/share/cc-agy-plugin   # plugin code, its Python environment, and the bundled agy
-rm -rf ~/.cache/cc-agy-plugin         # receipts and undo backups
+rm -rf ~/.cache/cc-agy-plugin         # receipts and undo backups (non-Claude hosts)
 ```
 
-This does not sign you out of Antigravity. Run `agy logout` before deleting the files if you want that too.
+If you used `claude plugin uninstall --keep-data` and no longer need those backups later, delete the plugin's folder under `~/.claude/plugins/data/` as well.
 
 [Back to the README](../README.md)

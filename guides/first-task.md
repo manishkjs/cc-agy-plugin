@@ -7,8 +7,7 @@ You need the plugin installed ([Setup](setup.md)) and `python3` on your PATH. Th
 ## 1. Make a small project with a bug
 
 ```bash
-mkdir ~/agy-demo && cd ~/agy-demo && git init
-
+DEMO_DIR="$(mktemp -d "$HOME/agy-demo-XXXXXX")" && cd "$DEMO_DIR" && git init && {
 cat > prices.py <<'EOF'
 def total(prices, discount=0):
     """Return the sum of prices after a percentage discount."""
@@ -29,15 +28,15 @@ class TotalTest(unittest.TestCase):
         self.assertEqual(total([120, 80], discount=10), 180)
 EOF
 
-git add . && git commit -m "Demo with one failing test"
-python3 -m unittest
+git add prices.py test_prices.py && git commit -m "Demo with one failing test" && python3 -m unittest
+}
 ```
 
 The last command should fail with `AssertionError: 190 != 180`. The code subtracts 10 instead of taking 10% off.
 
 ## 2. Check that the plugin is ready
 
-Start `claude` in `~/agy-demo` and run:
+Start `claude` in the demo folder you just created (`"$DEMO_DIR"`) and run:
 
 ```text
 /cc-agy-plugin:doctor
@@ -84,8 +83,10 @@ After the revert, `git diff` is empty again. A revert only touches the files tha
 ## 6. Clean up
 
 ```bash
-rm -rf ~/agy-demo
+cd ~ && [ -n "$DEMO_DIR" ] && rm -rf -- "$DEMO_DIR"
 ```
+
+(If you switched terminals, delete the `~/agy-demo-*` folder created in step 1.)
 
 ## Next: your own project
 

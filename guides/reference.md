@@ -121,7 +121,6 @@ Inspired by the architect/editor split popularized by Aider and by cheap-first m
 ```text
 cc-agy-plugin/
 ├── assets/
-│   ├── walkthrough-poster.png # Clickable preview poster for the README walkthrough
 │   ├── overview.svg          # High-level 4-step workflow diagram
 │   └── architecture.svg      # Cross-harness MCP architecture diagram
 ├── .claude-plugin/

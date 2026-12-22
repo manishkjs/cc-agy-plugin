@@ -20,7 +20,12 @@ def _bare_python_agy_sdk_stub(tmp_path_factory: pytest.TempPathFactory) -> Path 
     pkg.mkdir(parents=True, exist_ok=True)
     (pkg / "__init__.py").write_text("from . import hooks, types\n", encoding="utf-8")
     (pkg / "types.py").write_text(
-        "class AntigravityCancelledError(Exception):\n"
+        "import asyncio\n\n"
+        "class AntigravityCancelledError(asyncio.CancelledError):\n"
+        "    pass\n\n"
+        "class AntigravityConnectionError(Exception):\n"
+        "    pass\n\n"
+        "class AntigravityExecutionError(Exception):\n"
         "    pass\n\n"
         "class ToolCall:\n"
         "    def __init__(self, name='', id='', args=None):\n"
