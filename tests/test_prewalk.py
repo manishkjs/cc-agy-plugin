@@ -650,11 +650,92 @@ def test_drain_response_streams_respects_wait_for_deadline_and_ignores_sdk_cance
         await drain_response_streams(resp, tools, thoughts)
         return tools, thoughts
 
+    async def run_user_cancel_salvage_preserves_thoughts(sync: bool) -> tuple[list[dict[str, Any]], list[str]]:
+        """Inside an already-cancelled task (cancelling()==1 on 3.12+), salvage drain keeps thoughts."""
+        started = asyncio.Event()
+
+        def make_tc() -> Any:
+            if sync:
+                def _sync_gen() -> Any:
+                    yield {"name": "edit_file", "args": {"path": "a.py"}}
+                    raise asyncio.CancelledError("stored cancel")
+                return _sync_gen()
+
+            async def _async_gen() -> Any:
+                yield {"name": "edit_file", "args": {"path": "a.py"}}
+                raise asyncio.CancelledError("stored cancel")
+            return _async_gen()
+
+        def make_th() -> Any:
+            if sync:
+                def _sync_gen() -> Any:
+                    yield "saved reasoning"
+                    raise asyncio.CancelledError("stored cancel")
+                return _sync_gen()
+
+            async def _async_gen() -> Any:
+                yield "saved reasoning"
+                raise asyncio.CancelledError("stored cancel")
+            return _async_gen()
+
+        async def worker() -> tuple[list[dict[str, Any]], list[str]]:
+            tools: list[dict[str, Any]] = []
+            thoughts: list[str] = []
+            try:
+                started.set()
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                resp = types.SimpleNamespace(tool_calls=make_tc(), thoughts=make_th())
+                await asyncio.wait_for(drain_response_streams(resp, tools, thoughts), timeout=2.0)
+            return tools, thoughts
+
+        task = asyncio.create_task(worker())
+        await started.wait()
+        task.cancel()
+        return await task
+
+    async def run_boundary_cancel_does_not_start_second_stream() -> list[str]:
+        async def fast_tools() -> Any:
+            yield {"name": "edit_file"}
+
+        async def slow_thoughts() -> Any:
+            await asyncio.sleep(0.05)
+            yield "late"
+
+        thoughts: list[str] = []
+        resp = types.SimpleNamespace(tool_calls=fast_tools(), thoughts=slow_thoughts())
+        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+            await asyncio.wait_for(drain_response_streams(resp, [], thoughts), timeout=0.000001)
+        return thoughts
+
+    async def run_stubborn_stream_respects_hard_cleanup_ceiling() -> list[dict[str, Any]]:
+        async def stubborn() -> Any:
+            for _ in range(2):
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    pass
+            await asyncio.sleep(0.15)
+            yield {"name": "late"}
+
+        tools: list[dict[str, Any]] = []
+        resp = types.SimpleNamespace(tool_calls=stubborn(), thoughts=None)
+        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+            await asyncio.wait_for(drain_response_streams(resp, tools, []), timeout=0.01)
+        await asyncio.sleep(0.2)
+        return tools
+
     assert asyncio.run(run_deadline()) == []
     assert asyncio.run(run_sdk_cancel()) == ["kept-thought"]
     tools_out, thoughts_out = asyncio.run(run_replayed_plain_cancel_preserves_thoughts())
     assert [t["name"] for t in tools_out] == ["edit_file"]
     assert thoughts_out == ["plan the fix"]
+    for is_sync in (False, True):
+        u_tools, u_thoughts = asyncio.run(run_user_cancel_salvage_preserves_thoughts(sync=is_sync))
+        assert [t["name"] for t in u_tools] == ["edit_file"]
+        assert u_thoughts == ["saved reasoning"]
+    assert asyncio.run(run_boundary_cancel_does_not_start_second_stream()) == []
+    assert asyncio.run(run_stubborn_stream_respects_hard_cleanup_ceiling()) == []
 
 
 def test_run_sdk_worker_prewalk_handles_first_edit_and_propagates_external_cancel_during_drain(

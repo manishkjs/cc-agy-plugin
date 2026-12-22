@@ -679,40 +679,57 @@ def extract_sqlite_session_telemetry(save_dir: str | Path | None) -> dict[str, A
 async def _drain_single_stream(stream: Any, on_item: Any) -> None:
     """Drain one async or sync response stream, swallowing stream-originated errors only.
 
-    Running async streams in a child task lets both Python 3.10 and 3.11+ distinguish a stream
-    replaying a stored `asyncio.CancelledError` (such as a timed-out SDK `ChatResponse`, where the
-    child task itself finishes) from a live cancellation or `wait_for` timeout targeting the caller
-    (where the child task is still pending or `current.cancelling() > 0`).
+    Awaiting the child task via `asyncio.wait({child})` never raises the child's own exception or
+    replayed `asyncio.CancelledError` (such as a timed-out or user-cancelled SDK `ChatResponse`),
+    so `except asyncio.CancelledError` fires strictly for a live cancellation or `wait_for`
+    timeout targeting the caller across Python 3.10 through 3.13+.
     """
     if hasattr(stream, "__aiter__"):
+        active = True
+
         async def _consume() -> None:
             async for item in stream:
+                if not active:
+                    return
                 on_item(item)
 
         child = asyncio.create_task(_consume())
         try:
-            await asyncio.shield(child)
+            await asyncio.wait({child})
         except asyncio.CancelledError:
-            current = asyncio.current_task()
-            caller_cancelling = (
-                sys.version_info >= (3, 11) and current is not None and current.cancelling() > 0
-            )
-            if not child.done() or caller_cancelling:
+            active = False
+            if not child.done():
                 child.cancel()
                 try:
-                    await asyncio.wait_for(child, timeout=0.5)
-                except (Exception, asyncio.CancelledError):
-                    pass
-                raise
-        except Exception:  # allow-silent-except: best-effort response stream drain
-            pass
+                    await asyncio.wait({child}, timeout=0.5)
+                finally:
+                    if not child.done():
+                        child.add_done_callback(
+                            lambda t: None if t.cancelled() else t.exception()
+                        )
+                    elif not child.cancelled():
+                        child.exception()
+            elif not child.cancelled():
+                child.exception()
+            raise
+        if not child.cancelled():
+            child.exception()
     elif hasattr(stream, "__iter__"):
+        current = asyncio.current_task()
+        prior_cancels = (
+            current.cancelling()
+            if (sys.version_info >= (3, 11) and current is not None)
+            else 0
+        )
         try:
             for item in stream:
                 on_item(item)
         except asyncio.CancelledError:
-            current = asyncio.current_task()
-            if sys.version_info >= (3, 11) and current is not None and current.cancelling() > 0:
+            if (
+                sys.version_info >= (3, 11)
+                and current is not None
+                and current.cancelling() > prior_cancels
+            ):
                 raise
         except Exception:  # allow-silent-except: best-effort sync response stream drain
             pass
